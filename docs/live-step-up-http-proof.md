@@ -129,7 +129,8 @@ hold a slot, consume permission or grant access to the human review details.
 Other agents, missing requests and requests that can no longer be used receive
 the same refusal. Account sessions cannot access the agent operation.
 
-The agent starts by posting the mandate ID, host username, meeting type and exact
+The agent uses the [typed v2 SDK client](../packages/sdk/README.md#delegated-booking-proof)
+to post the mandate ID, host username, meeting type and exact
 start time to `/api/v2/delegated/bookings/prepare` using its own credential. For
 an in-scope request the listener returns a private preparation with `notHeld: true`
 and a summary without booker name or email. For a request that needs approval it
@@ -161,7 +162,7 @@ Disposable browser integration does not establish independent usability, a
 generally available approval link or host/guest bilateral authorization. The
 ordinary `/authority/review` route remains unavailable. The proposed terminal
 status/requester display design and explicit synthetic enablement review remain
-open. Normal routing and agent receipt delivery through the SDK or MCP remain
+open. The ordinary app route and the separate local MCP integration remain
 to be wired. Calendar,
 notifications, guest lifecycle, real-user policy and Cloud operation are not
 enabled by this proof.

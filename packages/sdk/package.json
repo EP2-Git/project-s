@@ -12,6 +12,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./actor": {
+      "types": "./dist/actor.d.ts",
+      "import": "./dist/actor.js"
     }
   },
   "scripts": {

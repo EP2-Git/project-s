@@ -100,8 +100,9 @@ async function main() {
   const { createStepUpReviewClient, StepUpReviewClientError, STEP_UP_REVIEW_RESPONSE_MAX_BYTES } =
     await import('../src/services/stepUpReviewClient.ts');
   const { readBoundedText } = await import('@project-s/contracts');
-  const { PROJECT_S_V2_CONTRACT_MEDIA_TYPE, v2CreateBookingResponseSchema, v2DelegatedStepUpResponseSchema,
-    v2PrepareBookingResponseSchema, v2ProblemEnvelopeSchema } = await import('@project-s/contracts/v2');
+  const { PROJECT_S_V2_CONTRACT_MEDIA_TYPE, v2ProblemEnvelopeSchema } = await import('@project-s/contracts/v2');
+  const { ProjectSTransportError } = await import('@project-s/sdk');
+  const { createProjectSActorClient, ProjectSActorApiError } = await import('@project-s/sdk/actor');
   const binding = { instanceId: randomUUID(), epoch: 1, audience: origin.origin };
   const removeFixtureBookings = (ids, ownerClause) => `
     delete from public.bookings where user_id in (${ids}) and id in (
@@ -133,42 +134,65 @@ async function main() {
   const httpClient = (user) => createStepUpReviewClient({
     baseUrl: httpProof.origin, accessToken: user.authorization.slice('Bearer '.length),
   });
-  const actorRequest = async (path, authorization, input, status, responseSchema, expectedCode) => {
+  const readActorResponse = async (response, credential, signal) => {
+    check(response.headers.get('cache-control') === 'no-store');
+    check(response.headers.get('content-type') === (response.ok ? PROJECT_S_V2_CONTRACT_MEDIA_TYPE : 'application/problem+json'));
+    const text = await readBoundedText(response.body, STEP_UP_REVIEW_RESPONSE_MAX_BYTES, {
+      declaredLength: response.headers.get('content-length'), signal,
+    });
+    check(!text.includes(credential) && !text.includes('booker@example.invalid') && !text.includes('Synthetic Booker') &&
+      !text.includes(binding.instanceId));
+    return text;
+  };
+  const actorClientFor = (credential) => createProjectSActorClient({
+    origin: httpProof.origin, credential,
+    fetch: async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      check(url.origin === httpProof.origin && request.headers.get('authorization') === `Bearer ${credential}`);
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]);
+      const response = await fetch(request, { signal });
+      if (response.ok) check(response.status === (url.pathname === '/api/v2/delegated/bookings' ? 201 : 200));
+      // Check the actual HTTP response independently of the SDK parser.
+      await readActorResponse(response.clone(), credential, signal);
+      return response;
+    },
+  });
+  const withoutRequestId = (problem) => {
+    const detail = { ...problem };
+    delete detail.requestId;
+    return detail;
+  };
+  const actorSdkProblem = async (operation, status, expectedCode) => {
+    let error;
+    try { await operation(); } catch (caught) { error = caught; }
+    check(error instanceof ProjectSActorApiError && error.responseStatus === status &&
+      error.problem.status === status && error.problem.code === expectedCode);
+    return withoutRequestId(error.problem);
+  };
+  const actorHttpProblem = async (path, authorization, input, status, expectedCode) => {
     const signal = AbortSignal.timeout(10_000);
     const response = await fetch(`${httpProof.origin}/api/v2/delegated/${path}`, {
       redirect: 'error', credentials: 'omit', cache: 'no-store', signal,
       ...(input === undefined ? {} : { method: 'POST', body: JSON.stringify(input) }),
       headers: { authorization, ...(input === undefined ? {} : { 'content-type': PROJECT_S_V2_CONTRACT_MEDIA_TYPE }) },
     });
-    check(response.status === status && response.headers.get('cache-control') === 'no-store');
-    check(response.headers.get('content-type') === (expectedCode ? 'application/problem+json' : PROJECT_S_V2_CONTRACT_MEDIA_TYPE));
-    const text = await readBoundedText(response.body, STEP_UP_REVIEW_RESPONSE_MAX_BYTES, {
-      declaredLength: response.headers.get('content-length'), signal,
-    });
-    check(!text.includes(authorization.slice('Bearer '.length)) &&
-      !text.includes('booker@example.invalid') && !text.includes('Synthetic Booker'));
-    const body = JSON.parse(text);
-    if (!expectedCode) return responseSchema.parse(body).data;
-    const { error } = v2ProblemEnvelopeSchema.parse(body);
-    check(error.status === status && error.code === expectedCode && !text.includes(binding.instanceId));
-    const detail = { ...error };
-    delete detail.requestId;
-    return detail;
+    check(response.status === status);
+    const text = await readActorResponse(response, authorization.slice('Bearer '.length), signal);
+    const { error } = v2ProblemEnvelopeSchema.parse(JSON.parse(text));
+    check(error.status === status && error.code === expectedCode);
+    return withoutRequestId(error);
   };
-  const actorStepUp = async (reviewId, authorization, status = 200) => {
-    const expectedCode = status === 200 ? undefined : status === 401 ? 'AUTHENTICATION_REQUIRED' : 'FORBIDDEN';
-    const data = await actorRequest(`step-ups/${reviewId}`, authorization, undefined, status,
-      v2DelegatedStepUpResponseSchema, expectedCode);
-    check(expectedCode ? !JSON.stringify(data).includes(reviewId) : data.reviewId === reviewId);
+  const actorStepUpProblem = async (reviewId, authorization, status = 403) => {
+    const code = status === 401 ? 'AUTHENTICATION_REQUIRED' : 'FORBIDDEN';
+    const data = await actorHttpProblem(`step-ups/${reviewId}`, authorization, undefined, status, code);
+    check(!JSON.stringify(data).includes(reviewId));
     return data;
   };
-  const actorPrepare = (authorization, input, status = 200, code) =>
-    actorRequest('bookings/prepare', authorization, input, status, v2PrepareBookingResponseSchema, code);
-  const actorCommit = (authorization, input, status = 201, code) =>
-    actorRequest('bookings', authorization, input, status, v2CreateBookingResponseSchema, code);
-  const actorReceipt = async (receiptId, authorization, status = 200, code) => {
-    const data = await actorRequest(`receipts/${receiptId}`, authorization, undefined, status, v2CreateBookingResponseSchema, code);
-    check(code ? !JSON.stringify(data).includes(receiptId) : data.receiptId === receiptId);
+  const actorReceiptProblem = async (receiptId, authorization, status = 403) => {
+    const code = status === 401 ? 'AUTHENTICATION_REQUIRED' : 'FORBIDDEN';
+    const data = await actorHttpProblem(`receipts/${receiptId}`, authorization, undefined, status, code);
+    check(!JSON.stringify(data).includes(receiptId));
     return data;
   };
   const httpProblem = async (reviewId, authorization, { method = 'GET', action = '', input, origin: requestOrigin } = {}) => {
@@ -381,8 +405,8 @@ async function main() {
     const instantAfter = (minutes) => new Date(clock + minutes * 60_000).toISOString().replace('Z', '000Z');
     const registered = await registerActorCredential({ context: await reauthenticate(a),
       label: 'Synthetic mandate actor', expiresAt: instantAfter(120), binding, rpc });
-    const actorAuthorization = `Bearer ${registered.credential}`;
-    const actorContext = await authenticateActor({ authorization: actorAuthorization,
+    const actorClient = actorClientFor(registered.credential);
+    const actorContext = await authenticateActor({ authorization: `Bearer ${registered.credential}`,
       requestId: `profile-proof-${randomUUID()}`, transport: 'http', binding, rpc });
     check(actorContext.principalId === a.context.principalId && actorContext.actorId === registered.actorId);
     const policy = {
@@ -537,7 +561,7 @@ async function main() {
     };
     stage = 'real actor HTTP preparation derives exact private-safe no-hold metadata';
     const preparationStarted = Date.now();
-    const prepared = await actorPrepare(actorAuthorization, preparationInput);
+    const { data: prepared } = await actorClient.prepareBooking(preparationInput);
     check(uuid(prepared.preparationId) && prepared.notHeld === true);
     check(Object.keys(prepared).sort().join(',') === 'expiresAt,notHeld,preparationId,summary,summaryDigest');
     check(Object.keys(prepared.summary).sort().join(',') ===
@@ -552,7 +576,7 @@ async function main() {
     record();
 
     stage = 'same authenticated HTTP intent reconciles original preparation without extending time';
-    const preparedRetry = await actorPrepare(actorAuthorization, preparationInput);
+    const { data: preparedRetry } = await actorClient.prepareBooking(preparationInput);
     check(JSON.stringify(preparedRetry) === JSON.stringify(prepared));
     check(sql(`select count(*) from private.v2_delegated_preparations where instance_id=${literal(binding.instanceId)}
       and epoch=1 and principal_id=${literal(a.context.principalId)} and actor_id=${literal(registered.actorId)};`) === '1');
@@ -561,13 +585,13 @@ async function main() {
     stage = 'HTTP preparation outside the mandate creates only a bounded step-up reference';
     const outsideInput = { ...preparationInput, startAt: slots[1].startAt };
     const stepStarted = Date.now();
-    const stepped = await actorPrepare(actorAuthorization, outsideInput, 428, 'STEP_UP_REQUIRED');
+    const stepped = await actorSdkProblem(() => actorClient.prepareBooking(outsideInput), 428, 'STEP_UP_REQUIRED');
     check(Object.keys(stepped).sort().join(',') === 'code,detail,status,stepUp,title,type');
     const { reviewId, reviewUrl: initialReviewUrl, expiresAt: initialReviewExpiresAt } = stepped.stepUp;
     check(uuid(reviewId) && initialReviewUrl === `${binding.audience}/authority/review#review=${reviewId}`);
     check(Date.parse(initialReviewExpiresAt) > stepStarted && Date.parse(initialReviewExpiresAt) <= Date.now() + 5 * 60_000 &&
       Date.parse(initialReviewExpiresAt) <= Date.parse(preparationMandate.expiresAt));
-    const steppedRetry = await actorPrepare(actorAuthorization, outsideInput, 428, 'STEP_UP_REQUIRED');
+    const steppedRetry = await actorSdkProblem(() => actorClient.prepareBooking(outsideInput), 428, 'STEP_UP_REQUIRED');
     check(JSON.stringify(steppedRetry) === JSON.stringify(stepped));
     record();
 
@@ -697,7 +721,7 @@ async function main() {
       input: { ...preparationInput, booker: { name: 'Synthetic Override', email: 'override@example.invalid' } },
       binding, rpc: observedRpc }), 'VALIDATION_ERROR', 400);
     check(calls === 0);
-    await actorPrepare(a.authorization, preparationInput, 401, 'AUTHENTICATION_REQUIRED');
+    await actorHttpProblem('bookings/prepare', a.authorization, preparationInput, 401, 'AUTHENTICATION_REQUIRED');
     record();
 
     stage = 'real other-principal actor and mismatched credential binding cannot prepare';
@@ -712,8 +736,9 @@ async function main() {
     check(JSON.stringify(foreignPreparation) === JSON.stringify(missingPreparation));
     await refusal(async () => prepareDelegatedBooking({ context: { ...await reauthenticateActor(registered), actorId: randomUUID() },
       input: preparationInput, binding, rpc }), 'AUTHENTICATION_REQUIRED', 401);
-    const hiddenHttp = await actorPrepare(foreignActorAuthorization, preparationInput, 403, 'FORBIDDEN');
-    const absentHttp = await actorPrepare(foreignActorAuthorization, { ...preparationInput, mandateId: randomUUID() }, 403, 'FORBIDDEN');
+    const hiddenHttp = await actorHttpProblem('bookings/prepare', foreignActorAuthorization, preparationInput, 403, 'FORBIDDEN');
+    const absentHttp = await actorHttpProblem('bookings/prepare', foreignActorAuthorization,
+      { ...preparationInput, mandateId: randomUUID() }, 403, 'FORBIDDEN');
     check(JSON.stringify(hiddenHttp) === JSON.stringify(absentHttp) &&
       !JSON.stringify(hiddenHttp).includes(preparationInput.mandateId));
     record();
@@ -859,7 +884,7 @@ async function main() {
         input: { expectedRevision: nextReview.revision, summaryDigest: nextReview.summaryDigest }, binding, rpc });
       await waitForPermission(nextPolicy.notBefore);
       const nextInput = { ...outsideInput, startAt, mandateId: nextMandate.mandateId };
-      const { stepUp } = await actorPrepare(actorAuthorization, nextInput, 428, 'STEP_UP_REQUIRED');
+      const { stepUp } = await actorSdkProblem(() => actorClient.prepareBooking(nextInput), 428, 'STEP_UP_REQUIRED');
       const nextExact = await getStepUpReview({ context: await reauthenticate(a), reviewId: stepUp.reviewId, binding, rpc });
       check(nextExact.expiresAt === stepUp.expiresAt && nextExact.exactSummary.startAt === startAt);
       return { mandate: nextMandate, input: nextInput, exact: nextExact, stepUp };
@@ -919,13 +944,13 @@ async function main() {
     const bookingStepUp = await createPendingStepUp(slots[2].startAt);
     const { reviewId: bookingReviewId, reviewUrl, expiresAt: reviewExpiresAt } = bookingStepUp.stepUp;
     check(reviewUrl === `${httpProof.origin}/authority/review#review=${bookingReviewId}`);
-    const pendingStatus = await actorStepUp(bookingReviewId, actorAuthorization);
-    check(pendingStatus.state === 'pending' && pendingStatus.expiresAt === reviewExpiresAt &&
+    const { data: pendingStatus } = await actorClient.getStepUp(bookingReviewId);
+    check(pendingStatus.state === 'pending' && pendingStatus.reviewId === bookingReviewId && pendingStatus.expiresAt === reviewExpiresAt &&
       Object.keys(pendingStatus).sort().join(',') === 'expiresAt,reviewId,state');
-    const foreignStatus = await actorStepUp(bookingReviewId, `Bearer ${otherActor.credential}`, 403);
-    const absentStatus = await actorStepUp(randomUUID(), `Bearer ${otherActor.credential}`, 403);
+    const foreignStatus = await actorStepUpProblem(bookingReviewId, foreignActorAuthorization);
+    const absentStatus = await actorStepUpProblem(randomUUID(), foreignActorAuthorization);
     check(JSON.stringify(foreignStatus) === JSON.stringify(absentStatus));
-    await actorStepUp(bookingReviewId, a.authorization, 401);
+    await actorStepUpProblem(bookingReviewId, a.authorization, 401);
     let browserOriginalApproval;
     if (browserProof) {
       stage = 'real browser approval commits before its response is lost';
@@ -970,58 +995,62 @@ async function main() {
         binding, rpc });
     }
     stage = 'original actor retrieves the approved preparation through its own HTTP request';
-    const approvedStatus = await actorStepUp(bookingReviewId, actorAuthorization);
-    check(approvedStatus.state === 'approved' &&
+    const { data: approvedStatus } = await actorClient.getStepUp(bookingReviewId);
+    check(approvedStatus.state === 'approved' && approvedStatus.reviewId === bookingReviewId &&
       Object.keys(approvedStatus).sort().join(',') === 'expiresAt,preparationId,reviewId,state');
     if (browserOriginalApproval) {
       check(approvedStatus.preparationId === browserOriginalApproval.preparationId &&
         approvedStatus.expiresAt === browserOriginalApproval.expiresAt);
     }
-    const secondRead = await actorStepUp(bookingReviewId, actorAuthorization);
+    const { data: secondRead } = await actorClient.getStepUp(bookingReviewId);
     check(JSON.stringify(secondRead) === JSON.stringify(approvedStatus));
 
     stage = 'original actor commits over HTTP and loses the response after the write';
     const bookingInput = { preparationId: approvedStatus.preparationId, idempotencyKey: randomUUID() };
     dropBookingResponse = true;
     let lostResponse;
-    try { await actorCommit(actorAuthorization, bookingInput); }
+    try { await actorClient.createBooking(bookingInput); }
     catch (error) { lostResponse = error; }
-    check(lostResponse instanceof TypeError && droppedBookingResponses === 1 && !dropBookingResponse);
+    check(lostResponse instanceof ProjectSTransportError && droppedBookingResponses === 1 && !dropBookingResponse);
     const committedReceiptId = sql(`select receipt_id from private.v2_booking_receipts
       where instance_id=${literal(binding.instanceId)} and epoch=1
       and preparation_id=${literal(bookingInput.preparationId)};`);
     check(uuid(committedReceiptId));
 
     stage = 'exact HTTP retry and receipt read recover the original booking';
-    const receipt = await actorCommit(actorAuthorization, bookingInput);
+    const { data: receipt } = await actorClient.createBooking(bookingInput);
     check(receipt.receiptId === committedReceiptId && receipt.booking.startAt === slots[2].startAt &&
       receipt.booking.endAt === slots[2].endAt && receipt.booking.guestTimeZone === 'America/Halifax');
-    const readReceipt = await actorReceipt(receipt.receiptId, actorAuthorization);
+    const { data: readReceipt } = await actorClient.getReceipt(receipt.receiptId);
     check(JSON.stringify(receipt) === JSON.stringify(readReceipt));
-    const foreignReceipt = await actorReceipt(receipt.receiptId, foreignActorAuthorization, 403, 'FORBIDDEN');
-    const missingReceipt = await actorReceipt(randomUUID(), foreignActorAuthorization, 403, 'FORBIDDEN');
+    const foreignReceipt = await actorReceiptProblem(receipt.receiptId, foreignActorAuthorization);
+    const missingReceipt = await actorReceiptProblem(randomUUID(), foreignActorAuthorization);
     check(JSON.stringify(foreignReceipt) === JSON.stringify(missingReceipt));
-    await actorReceipt(receipt.receiptId, a.authorization, 401, 'AUTHENTICATION_REQUIRED');
-    await actorCommit(foreignActorAuthorization, bookingInput, 403, 'FORBIDDEN');
-    await actorCommit(a.authorization, bookingInput, 401, 'AUTHENTICATION_REQUIRED');
+    await actorReceiptProblem(receipt.receiptId, a.authorization, 401);
+    await actorHttpProblem('bookings', foreignActorAuthorization, bookingInput, 403, 'FORBIDDEN');
+    await actorHttpProblem('bookings', a.authorization, bookingInput, 401, 'AUTHENTICATION_REQUIRED');
 
     stage = 'approved competing request receives a structured slot-unavailable refusal';
-    const competingStatus = await actorStepUp(deletionStepUp.exact.reviewId, actorAuthorization);
-    check(competingStatus.state === 'approved' && competingStatus.preparationId === deletionApproved.preparationId);
-    await actorCommit(actorAuthorization, { ...bookingInput, preparationId: competingStatus.preparationId },
+    const { data: competingStatus } = await actorClient.getStepUp(deletionStepUp.exact.reviewId);
+    check(competingStatus.state === 'approved' && competingStatus.reviewId === deletionStepUp.exact.reviewId &&
+      competingStatus.preparationId === deletionApproved.preparationId);
+    await actorSdkProblem(() => actorClient.createBooking({ ...bookingInput, preparationId: competingStatus.preparationId }),
       409, 'IDEMPOTENCY_KEY_REUSED');
     const competingInput = { preparationId: competingStatus.preparationId, idempotencyKey: randomUUID() };
-    const unavailable = await actorCommit(actorAuthorization, competingInput, 409, 'SLOT_UNAVAILABLE');
-    check(JSON.stringify(unavailable) === JSON.stringify(await actorCommit(actorAuthorization, competingInput, 409, 'SLOT_UNAVAILABLE')));
+    const unavailable = await actorSdkProblem(() => actorClient.createBooking(competingInput), 409, 'SLOT_UNAVAILABLE');
+    const unavailableRetry = await actorSdkProblem(() => actorClient.createBooking(competingInput), 409, 'SLOT_UNAVAILABLE');
+    check(JSON.stringify(unavailable) === JSON.stringify(unavailableRetry));
     check(sql(`select count(*) from private.v2_booking_receipts where instance_id=${literal(binding.instanceId)}
       and epoch=1 and preparation_id=${literal(competingInput.preparationId)};`) === '0');
     check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)}
       and meeting_type_id=${literal(meeting.data.id)} and start_time=${literal(slots[2].startAt)}::timestamptz
       and status='confirmed';`) === '1');
     stage = 'consumed continuation is opaque while its separate exact receipt still reconciles';
-    const consumedStatus = await actorStepUp(bookingReviewId, actorAuthorization, 403);
-    const missingStatus = await actorStepUp(randomUUID(), actorAuthorization, 403);
-    check(JSON.stringify(consumedStatus) === JSON.stringify(missingStatus));
+    const missingReviewId = randomUUID();
+    const consumedStatus = await actorSdkProblem(() => actorClient.getStepUp(bookingReviewId), 403, 'FORBIDDEN');
+    const missingStatus = await actorSdkProblem(() => actorClient.getStepUp(missingReviewId), 403, 'FORBIDDEN');
+    check(JSON.stringify(consumedStatus) === JSON.stringify(missingStatus) &&
+      !JSON.stringify(consumedStatus).includes(bookingReviewId) && !JSON.stringify(missingStatus).includes(missingReviewId));
     record();
 
     stage = 'own deletion and exact retry remove PII without a second event';
@@ -1218,6 +1247,7 @@ async function main() {
   console.log('Actor preparation HTTP: exact retry returned the original no-hold preparation and the original step-up reference. No slot reserved, budget spent or grant created. Account and foreign requests refused.');
   console.log('Actor step-up continuation: the original actor requested the approval link, read pending and approved over HTTP, committed once and recovered the same receipt; account, foreign and consumed reads refused.');
   console.log('Actor booking and receipt HTTP: exact retry after a dropped commit response recovered one booking and its receipt; competing approval returned SLOT_UNAVAILABLE.');
+  console.log('Actor SDK: prepared within scope, received an approval link for an exception, and used the original actor credential to resume, commit and recover the same receipt.');
 }
 
 try { await main(); }
