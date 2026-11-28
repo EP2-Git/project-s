@@ -132,7 +132,7 @@ describe('typed actor booking client', () => {
       createProjectSActorClient({ origin: selectedOrigin, credential: selectedCredential, fetch: fetchMock });
     expect(() => configure('http://127.0.0.1:54321')).not.toThrow();
     for (const value of ['not a URL', 'http://authority.example.invalid', origin + '/api',
-      origin + '?context=demo', origin + '#demo', 'https://user:example@authority.example.invalid']) {
+      origin + '?context=demo', origin + '#demo', 'https://user:example@example.invalid']) {
       expect(() => configure(value)).toThrow(TypeError);
     }
     for (const value of ['account-jwt', 'Bearer ' + credential, credential + '=', credential + '\n',
