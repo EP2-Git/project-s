@@ -90,13 +90,16 @@ The listener still refuses requests until the instance is locked/configured.
 
 The phone journey starts signed out at an opaque review link, uses the ordinary
 password sign-in form, returns to that exact request, and displays details from
-the verified pending response. A separate real
-account cannot see them. The desktop journey declines a different pending
+the verified pending response. The review screen itself confirms the return, so
+sign-in adds no floating success notification over the meeting or actions. A
+separate real account cannot see them. The desktop journey declines a different pending
 request through focused keyboard controls; SQL checks that the original
 permission remains valid and no replacement grant was created.
 
 A later browser approval deliberately loses its successful response after SQL
-commit. The same mounted screen retries the exact action without a GET preflight.
+commit. The proof checks the retry button can receive a pointer immediately, then
+clicks it on the same mounted phone-sized screen to retry the exact action.
+The retry submits the original request directly.
 Independent SQL reads verify the original preparation/deadline, one grant and an
 unchanged event sequence. The UI acknowledges permission, never a booking. A
 reload uses neutral unavailable recovery rather than inferring a terminal state.
@@ -107,9 +110,9 @@ or mocked HTTP. It never records traces, HAR, Auth headers or password forms.
 Axe, responsive bounds, keyboard behavior and screenshots of synthetic review
 states provide agent-run evidence; screenshots are not independent usability
 evaluation. Accessibility scans wait for actual finite UI animations to finish,
-then check the whole page, including the sign-in toast; no rules or elements are
-excluded. Browser contexts close before listener quiescence and owned SQL
-cleanup. An uncertain shutdown withholds cleanup and fails the proof.
+then check the whole page with all rules active. Browser contexts close before
+listener quiescence and owned SQL cleanup. An uncertain shutdown withholds
+cleanup and fails the proof.
 
 The original loaded phone page is retained only for the final private-state
 clearing check; it is not treated as a fresh or usable review after later
