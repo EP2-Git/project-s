@@ -128,9 +128,8 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
     };
   };
   const accessible = async (page) => {
-    // Scan settled rendered styles, including the normal Login success toast.
-    // Await real finite transitions; persistent progress motion must not hang
-    // the proof, and a canceled animation still completes this settling step.
+    // Scan settled rendered styles. Await finite transitions without blocking
+    // on persistent progress motion or canceled animations.
     await page.evaluate(async () => {
       await Promise.all(globalThis.document.getAnimations()
         .filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime))
@@ -195,6 +194,8 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
     await expect(submit).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(page).toHaveURL(`${base}${reviewPath(reviewId)}`);
+    // Check immediately so a transient notification cannot pass by expiring.
+    check(await page.getByText('Logged in successfully', { exact: true }).count() === 0);
   };
   const pending = async (page, exact) => {
     const summary = exact.exactSummary;
@@ -364,7 +365,14 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         await page.keyboard.press('Space');
         report('lost approval uncertainty');
         await expect(page.getByRole('heading', { name: 'We haven’t received the result yet.', exact: true })).toBeVisible();
-        await expect(page.getByRole('button', { name: 'Retry the same approval', exact: true })).toBeEnabled();
+        const retry = page.getByRole('button', { name: 'Retry the same approval', exact: true });
+        await expect(retry).toBeEnabled();
+        await retry.scrollIntoViewIfNeeded();
+        check(await retry.evaluate((button) => {
+          const { left, top, width, height } = button.getBoundingClientRect();
+          const hit = button.ownerDocument.elementFromPoint(left + width / 2, top + height / 2);
+          return hit !== null && button.contains(hit);
+        }));
         await expect(page.getByRole('button', { name: 'Decline this request', exact: true })).toBeDisabled();
         await expect(page.getByRole('heading', { name: 'Approval recorded', exact: true })).toHaveCount(0);
         observed.assert([observed.read, observed.approve(exactReview)]);
@@ -377,8 +385,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
           check(!retried);
           report('same approval retry');
           const retry = page.getByRole('button', { name: 'Retry the same approval', exact: true });
-          await retry.focus();
-          await page.keyboard.press('Enter');
+          await retry.click();
           report('approval acknowledgement');
           await expect(page.getByRole('heading', { name: 'Approval recorded', exact: true })).toBeVisible();
           observed.assert([observed.read, observed.approve(exactReview), observed.approve(exactReview)]);

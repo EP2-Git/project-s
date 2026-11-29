@@ -3,11 +3,13 @@ export const getPostSignupDestination = (hasSession: boolean) =>
 
 const approvalDestination = /^\/authority\/review#review=[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/;
 
+export const isApprovalReviewDestination = (value: string): boolean => approvalDestination.test(value);
+
 // Navigation carries only a known screen or an opaque review reference.
 // The destination's server still verifies the current caller and permission.
 const safeDestination = (value: string | null) =>
   value === '/dashboard' || value === '/profile-settings' ||
-  (typeof value === 'string' && approvalDestination.test(value))
+  (typeof value === 'string' && isApprovalReviewDestination(value))
     ? value
     : '/dashboard';
 

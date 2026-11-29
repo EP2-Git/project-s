@@ -8,7 +8,7 @@ import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle }
 import { supabase } from '@/lib/supabaseClient';
 import { toast } from 'sonner';
 import Logo from '@/components/common/Logo';
-import { authRoute, getAuthReturnTo } from '@/lib/auth';
+import { authRoute, getAuthReturnTo, isApprovalReviewDestination } from '@/lib/auth';
 
 const Login = () => {
   const [email, setEmail] = useState('');
@@ -57,7 +57,8 @@ const Login = () => {
         throw error;
       }
 
-      toast.success('Logged in successfully');
+      // Returning to the review confirms sign-in and keeps its controls clear.
+      if (!isApprovalReviewDestination(returnTo)) toast.success('Logged in successfully');
       navigate(returnTo, { replace: true });
     } catch {
       toast.error('Unable to sign in. Check your credentials and try again.');
