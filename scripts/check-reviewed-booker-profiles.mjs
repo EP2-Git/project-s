@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createClient } from '@supabase/supabase-js';
 import { collectDoctor, parseEnv } from './lib/local-setup.mjs';
+import { PROJECT_S_MCP_PROTOCOL_VERSION, startProjectSActorMcpClient } from './lib/project-s-mcp-client.mjs';
 import { startStepUpHttpProof } from './lib/step-up-http-proof.mjs';
 
 // This proof owns only disposable, synthetic fixtures. It never enables an app route,
@@ -100,7 +101,8 @@ async function main() {
   const { createStepUpReviewClient, StepUpReviewClientError, STEP_UP_REVIEW_RESPONSE_MAX_BYTES } =
     await import('../src/services/stepUpReviewClient.ts');
   const { readBoundedText } = await import('@project-s/contracts');
-  const { PROJECT_S_V2_CONTRACT_MEDIA_TYPE, v2ProblemEnvelopeSchema } = await import('@project-s/contracts/v2');
+  const { PROJECT_S_V2_CONTRACT_MEDIA_TYPE, v2CreateBookingResponseSchema, v2DelegatedStepUpResponseSchema,
+    v2PrepareBookingResponseSchema, v2ProblemEnvelopeSchema } = await import('@project-s/contracts/v2');
   const { ProjectSTransportError } = await import('@project-s/sdk');
   const { createProjectSActorClient, ProjectSActorApiError } = await import('@project-s/sdk/actor');
   const binding = { instanceId: randomUUID(), epoch: 1, audience: origin.origin };
@@ -112,6 +114,7 @@ async function main() {
   const clients = [];
   let configured = false;
   let failed = false;
+  let actorMcp;
   let httpProof;
   let browserAssets;
   let browserProof;
@@ -417,6 +420,31 @@ async function main() {
     };
     record();
 
+    stage = 'real local actor MCP process discovers only its four delegated operations';
+    actorMcp = startProjectSActorMcpClient({ actorOrigin: httpProof.origin, credential: registered.credential });
+    const checkMcpPrivacy = (result) => {
+      const text = JSON.stringify(result);
+      check(!text.includes(registered.credential) && !text.includes('booker@example.invalid') &&
+        !text.includes('Synthetic Booker') && !text.includes(binding.instanceId));
+    };
+    const discovery = await actorMcp.discover();
+    const listing = await actorMcp.listTools();
+    checkMcpPrivacy(discovery);
+    checkMcpPrivacy(listing);
+    check(discovery.supportedVersions.length === 1 &&
+      discovery.supportedVersions[0] === PROJECT_S_MCP_PROTOCOL_VERSION &&
+      discovery.capabilities.tools.listChanged === false);
+    check(listing.tools.map(({ name }) => name).sort().join(',') === [
+      'project_s_create_delegated_booking_v2', 'project_s_get_delegated_receipt_v2',
+      'project_s_get_delegated_step_up_v2', 'project_s_prepare_delegated_booking_v2',
+    ].join(','));
+    const callActorMcp = async (tool, input, schema, isError = false) => {
+      const result = await actorMcp.callTool(tool, input);
+      checkMcpPrivacy(result);
+      check(result.isError === isError);
+      return schema.parse(result.structuredContent);
+    };
+
     stage = 'owner receives an exact normalized policy review and bounded deadline';
     const reviewStarted = Date.now();
     const reviewed = await createMandateReview({ context: await reauthenticate(a), input: policy, binding, rpc });
@@ -578,6 +606,9 @@ async function main() {
     stage = 'same authenticated HTTP intent reconciles original preparation without extending time';
     const { data: preparedRetry } = await actorClient.prepareBooking(preparationInput);
     check(JSON.stringify(preparedRetry) === JSON.stringify(prepared));
+    const { data: mcpPrepared } = await callActorMcp(
+      'project_s_prepare_delegated_booking_v2', preparationInput, v2PrepareBookingResponseSchema);
+    check(JSON.stringify(mcpPrepared) === JSON.stringify(prepared));
     check(sql(`select count(*) from private.v2_delegated_preparations where instance_id=${literal(binding.instanceId)}
       and epoch=1 and principal_id=${literal(a.context.principalId)} and actor_id=${literal(registered.actorId)};`) === '1');
     record();
@@ -876,7 +907,11 @@ async function main() {
       input: stepUpApproval, binding, rpc }), 'VERSION_CONFLICT', 409);
     record();
 
-    const createPendingStepUp = async (startAt = outsideInput.startAt) => {
+    const createPendingStepUp = async (
+      startAt = outsideInput.startAt,
+      requestApproval = async (input) =>
+        (await actorSdkProblem(() => actorClient.prepareBooking(input), 428, 'STEP_UP_REQUIRED')).stepUp,
+    ) => {
       const nextPolicy = { ...preparationPolicy,
         notBefore: new Date(Date.now() + 6_000).toISOString().replace('Z', '000Z') };
       const nextReview = await createMandateReview({ context: await reauthenticate(a), input: nextPolicy, binding, rpc });
@@ -884,7 +919,7 @@ async function main() {
         input: { expectedRevision: nextReview.revision, summaryDigest: nextReview.summaryDigest }, binding, rpc });
       await waitForPermission(nextPolicy.notBefore);
       const nextInput = { ...outsideInput, startAt, mandateId: nextMandate.mandateId };
-      const { stepUp } = await actorSdkProblem(() => actorClient.prepareBooking(nextInput), 428, 'STEP_UP_REQUIRED');
+      const stepUp = await requestApproval(nextInput);
       const nextExact = await getStepUpReview({ context: await reauthenticate(a), reviewId: stepUp.reviewId, binding, rpc });
       check(nextExact.expiresAt === stepUp.expiresAt && nextExact.exactSummary.startAt === startAt);
       return { mandate: nextMandate, input: nextInput, exact: nextExact, stepUp };
@@ -940,11 +975,23 @@ async function main() {
     check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)};`) === '0');
     record();
 
-    stage = 'requesting actor receives only its pending continuation status';
-    const bookingStepUp = await createPendingStepUp(slots[2].startAt);
+    stage = 'local actor MCP requests the same approval link used by the browser';
+    const bookingStepUp = await createPendingStepUp(slots[2].startAt, async (input) => {
+      const { error } = await callActorMcp(
+        'project_s_prepare_delegated_booking_v2', input, v2ProblemEnvelopeSchema, true);
+      check(error.code === 'STEP_UP_REQUIRED' && error.status === 428 && error.stepUp);
+      return error.stepUp;
+    });
     const { reviewId: bookingReviewId, reviewUrl, expiresAt: reviewExpiresAt } = bookingStepUp.stepUp;
     check(reviewUrl === `${httpProof.origin}/authority/review#review=${bookingReviewId}`);
+    const sdkStepUp = await actorSdkProblem(() => actorClient.prepareBooking(bookingStepUp.input), 428, 'STEP_UP_REQUIRED');
+    check(JSON.stringify(sdkStepUp.stepUp) === JSON.stringify(bookingStepUp.stepUp));
+
+    stage = 'requesting actor receives only its pending continuation status';
     const { data: pendingStatus } = await actorClient.getStepUp(bookingReviewId);
+    const { data: mcpPending } = await callActorMcp(
+      'project_s_get_delegated_step_up_v2', { reviewId: bookingReviewId }, v2DelegatedStepUpResponseSchema);
+    check(JSON.stringify(mcpPending) === JSON.stringify(pendingStatus));
     check(pendingStatus.state === 'pending' && pendingStatus.reviewId === bookingReviewId && pendingStatus.expiresAt === reviewExpiresAt &&
       Object.keys(pendingStatus).sort().join(',') === 'expiresAt,reviewId,state');
     const foreignStatus = await actorStepUpProblem(bookingReviewId, foreignActorAuthorization);
@@ -1003,7 +1050,10 @@ async function main() {
         approvedStatus.expiresAt === browserOriginalApproval.expiresAt);
     }
     const { data: secondRead } = await actorClient.getStepUp(bookingReviewId);
-    check(JSON.stringify(secondRead) === JSON.stringify(approvedStatus));
+    const { data: mcpApproved } = await callActorMcp(
+      'project_s_get_delegated_step_up_v2', { reviewId: bookingReviewId }, v2DelegatedStepUpResponseSchema);
+    check(JSON.stringify(secondRead) === JSON.stringify(approvedStatus) &&
+      JSON.stringify(mcpApproved) === JSON.stringify(approvedStatus));
 
     stage = 'original actor commits over HTTP and loses the response after the write';
     const bookingInput = { preparationId: approvedStatus.preparationId, idempotencyKey: randomUUID() };
@@ -1017,12 +1067,18 @@ async function main() {
       and preparation_id=${literal(bookingInput.preparationId)};`);
     check(uuid(committedReceiptId));
 
-    stage = 'exact HTTP retry and receipt read recover the original booking';
+    stage = 'exact retry through local actor MCP recovers the original SDK booking';
+    const { data: mcpRetry } = await callActorMcp(
+      'project_s_create_delegated_booking_v2', bookingInput, v2CreateBookingResponseSchema);
     const { data: receipt } = await actorClient.createBooking(bookingInput);
+    check(JSON.stringify(mcpRetry) === JSON.stringify(receipt));
     check(receipt.receiptId === committedReceiptId && receipt.booking.startAt === slots[2].startAt &&
       receipt.booking.endAt === slots[2].endAt && receipt.booking.guestTimeZone === 'America/Halifax');
     const { data: readReceipt } = await actorClient.getReceipt(receipt.receiptId);
-    check(JSON.stringify(receipt) === JSON.stringify(readReceipt));
+    const { data: mcpReceipt } = await callActorMcp(
+      'project_s_get_delegated_receipt_v2', { receiptId: receipt.receiptId }, v2CreateBookingResponseSchema);
+    check(JSON.stringify(receipt) === JSON.stringify(readReceipt) &&
+      JSON.stringify(receipt) === JSON.stringify(mcpReceipt));
     const foreignReceipt = await actorReceiptProblem(receipt.receiptId, foreignActorAuthorization);
     const missingReceipt = await actorReceiptProblem(randomUUID(), foreignActorAuthorization);
     check(JSON.stringify(foreignReceipt) === JSON.stringify(missingReceipt));
@@ -1039,7 +1095,10 @@ async function main() {
     const competingInput = { preparationId: competingStatus.preparationId, idempotencyKey: randomUUID() };
     const unavailable = await actorSdkProblem(() => actorClient.createBooking(competingInput), 409, 'SLOT_UNAVAILABLE');
     const unavailableRetry = await actorSdkProblem(() => actorClient.createBooking(competingInput), 409, 'SLOT_UNAVAILABLE');
-    check(JSON.stringify(unavailable) === JSON.stringify(unavailableRetry));
+    const { error: mcpUnavailable } = await callActorMcp(
+      'project_s_create_delegated_booking_v2', competingInput, v2ProblemEnvelopeSchema, true);
+    check(JSON.stringify(unavailable) === JSON.stringify(unavailableRetry) &&
+      JSON.stringify(unavailable) === JSON.stringify(withoutRequestId(mcpUnavailable)));
     check(sql(`select count(*) from private.v2_booking_receipts where instance_id=${literal(binding.instanceId)}
       and epoch=1 and preparation_id=${literal(competingInput.preparationId)};`) === '0');
     check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)}
@@ -1187,6 +1246,12 @@ async function main() {
   } finally {
     let previousStage = stage;
     let httpQuiescent = true;
+    stage = 'local actor MCP shutdown before listener or fixture cleanup';
+    try { await actorMcp?.close(); } catch {
+      httpQuiescent = false;
+      if (!failed) previousStage = stage;
+      failed = true;
+    }
     stage = 'real browser shutdown before listener or fixture cleanup';
     try { await browserProof?.close(); } catch {
       httpQuiescent = false;
@@ -1248,6 +1313,7 @@ async function main() {
   console.log('Actor step-up continuation: the original actor requested the approval link, read pending and approved over HTTP, committed once and recovered the same receipt; account, foreign and consumed reads refused.');
   console.log('Actor booking and receipt HTTP: exact retry after a dropped commit response recovered one booking and its receipt; competing approval returned SLOT_UNAVAILABLE.');
   console.log('Actor SDK: prepared within scope, received an approval link for an exception, and used the original actor credential to resume, commit and recover the same receipt.');
+  console.log('Local actor MCP: discovered four delegated tools, returned the exact approval link, and recovered the same booking receipt after the SDK response was lost.');
 }
 
 try { await main(); }
