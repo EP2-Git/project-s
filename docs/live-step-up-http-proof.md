@@ -159,13 +159,17 @@ can use its exact retry or receipt read to reconcile the result.
 Without `--browser`, the native proof approves through the private issuer adapter
 and exercises the same agent HTTP requests.
 
+The [local actor MCP subprocess](mcp-local-stdio.md#synthetic-delegated-booking)
+shares this listener through the typed SDK. The proof checks the scoped tool
+list and reconciles the same approved booking and receipt across the SDK and
+stdio clients. The server verifies the credential at the HTTP boundary.
+
 ## Remaining product gates
 
 Disposable browser integration does not establish independent usability, a
 generally available approval link or host/guest bilateral authorization. The
 ordinary `/authority/review` route remains unavailable. The proposed terminal
 status/requester display design and explicit synthetic enablement review remain
-open. The ordinary app route and the separate local MCP integration remain
-to be wired. Calendar,
+open. The ordinary app route remains gated. Calendar,
 notifications, guest lifecycle, real-user policy and Cloud operation are not
 enabled by this proof.

@@ -5,10 +5,6 @@ import {
   PROJECT_S_MCP_SERVER_INFO,
 } from './constants.mjs';
 
-const PROTOCOL_META = Object.freeze({
-  'io.modelcontextprotocol/serverInfo': PROJECT_S_MCP_SERVER_INFO,
-});
-
 const SAFE_PROBLEMS = Object.freeze({
   VALIDATION_ERROR: [
     400,
@@ -34,14 +30,6 @@ const createProblem = (code, { fieldErrors } = {}) => {
     ...(fieldErrors?.length ? { fieldErrors } : {}),
   };
 };
-
-const serverMeta = () => ({ ...PROTOCOL_META });
-
-const completeResult = (value) => ({
-  resultType: 'complete',
-  ...value,
-  _meta: serverMeta(),
-});
 
 const jsonRpcResult = (id, result) => ({ jsonrpc: '2.0', id, result });
 
@@ -89,24 +77,6 @@ const safeTextFor = (toolName, structuredContent, isError) => {
     requestId: structuredContent.requestId,
   });
 };
-
-const toolResult = (toolName, structuredContent, isError) =>
-  completeResult({
-    content: [
-      {
-        type: 'text',
-        text: safeTextFor(toolName, structuredContent, isError),
-      },
-    ],
-    structuredContent,
-    isError,
-  });
-
-const problemEnvelope = (problem) => ({
-  contractVersion: 1,
-  requestId: problem.requestId,
-  error: problem,
-});
 
 const validateModernMeta = (params) => {
   if (!isRecord(params) || !isRecord(params._meta)) {
@@ -192,9 +162,30 @@ export const createProjectSMcpServer = ({ tools, diagnostics = () => {} }) => {
   if (!Array.isArray(tools) || tools.length !== 4) {
     throw new Error('Project S MCP requires exactly four approved v1 tools.');
   }
+  return createProjectSMcpProtocolServer({
+    tools, diagnostics, contractVersion: 1, serverInfo: PROJECT_S_MCP_SERVER_INFO,
+    instructions: PROJECT_S_MCP_INSTRUCTIONS, ttlMs: 300_000, cacheScope: 'public',
+  });
+};
 
+// Internal protocol machinery. The v1 and actor runtimes each choose their
+// own fixed manifest and contract version before reading any client input.
+export const createProjectSMcpProtocolServer = ({
+  tools, diagnostics = () => {}, contractVersion, serverInfo, instructions, ttlMs, cacheScope,
+}) => {
   const toolsByName = new Map(tools.map((tool) => [tool.name, tool]));
   const inFlight = new Map();
+  const completeResult = (value) => ({
+    resultType: 'complete',
+    ...value,
+    _meta: { 'io.modelcontextprotocol/serverInfo': serverInfo },
+  });
+  const toolResult = (toolName, structuredContent, isError) => completeResult({
+    content: [{ type: 'text', text: safeTextFor(toolName, structuredContent, isError) }],
+    structuredContent,
+    isError,
+  });
+  const problemEnvelope = (problem) => ({ contractVersion, requestId: problem.requestId, error: problem });
 
   const handleNotification = (message) => {
     if (!validateNotification(message)) return;
@@ -232,9 +223,9 @@ export const createProjectSMcpServer = ({ tools, diagnostics = () => {} }) => {
 
     const parsedInput = tool.parseInput(params.arguments);
     if (!parsedInput.success) {
-      const problem = createProblem('VALIDATION_ERROR', {
-        fieldErrors: safeFieldErrors(parsedInput.error.issues ?? []),
-      });
+      const problem = createProblem('VALIDATION_ERROR', contractVersion === 1
+        ? { fieldErrors: safeFieldErrors(parsedInput.error.issues ?? []) }
+        : undefined);
       return {
         result: toolResult(tool.name, problemEnvelope(problem), true),
       };
@@ -297,9 +288,9 @@ export const createProjectSMcpServer = ({ tools, diagnostics = () => {} }) => {
         completeResult({
           supportedVersions: [MCP_PROTOCOL_VERSION],
           capabilities: { tools: { listChanged: false } },
-          instructions: PROJECT_S_MCP_INSTRUCTIONS,
-          ttlMs: 300_000,
-          cacheScope: 'public',
+          instructions,
+          ttlMs,
+          cacheScope,
         }),
       );
     }
@@ -332,8 +323,8 @@ export const createProjectSMcpServer = ({ tools, diagnostics = () => {} }) => {
               annotations,
             }),
           ),
-          ttlMs: 300_000,
-          cacheScope: 'public',
+          ttlMs,
+          cacheScope,
         }),
       );
     }
