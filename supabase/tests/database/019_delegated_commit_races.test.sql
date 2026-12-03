@@ -165,7 +165,8 @@ begin
     ('standing-v1-first',interval '9 hours'),('step-up-v1-first',interval '10 hours'),
     ('standing-v2-first',interval '11 hours'),('step-up-v2-first',interval '12 hours'),
     ('standing-revoke-first',interval '13 hours'),('standing-commit-first',interval '14 hours'),
-    ('step-up-revoke-first',interval '15 hours'),('step-up-commit-first',interval '16 hours')
+    ('step-up-revoke-first',interval '15 hours'),('step-up-commit-first',interval '16 hours'),
+    ('step-up-timeout',interval '17 hours')
   ) fixtures(label,slot_offset);
 
   permission_start := clock_timestamp()+interval '5 seconds';
@@ -514,6 +515,88 @@ where e.instance_id = project_s_delegated_races.id('instance')
   and e.principal_id = project_s_delegated_races.id('issuer')
   and e.epoch = 1
 group by baseline.committed, baseline.mandate_revoked, baseline.step_up_revoked;
+
+-- Start the statement deadline before calling the RPC. It takes precedence
+-- over the RPC's longer lock timeout while the principal fence is held.
+create temporary table delegated_timeout_attempt as
+select c.slot_start, c.mandate_id, c.preparation_id, c.review_id,
+  p.instance_id, p.epoch, p.principal_id, p.event_sequence,
+  format($query$
+    select public.project_s_commit_delegated_booking_v2(
+      project_s_delegated_races.actor(), %L::uuid, %L::uuid)
+  $query$, c.preparation_id, project_s_delegated_races.id('v2-key-' || c.label)) as commit_sql
+from project_s_delegated_races.cases c
+join private.v2_authority_principals p on
+  (p.instance_id, p.epoch, p.principal_id) =
+  (project_s_delegated_races.id('instance'), 1, project_s_delegated_races.id('issuer'))
+where c.label = 'step-up-timeout';
+
+select is(dblink_exec('race_holder','begin'),'BEGIN','deadline holder begins');
+select is((select count(*) from dblink('race_holder', $hold$
+  select principal_id from private.v2_authority_principals
+  where (instance_id, epoch, principal_id) =
+    (project_s_delegated_races.id('instance'), 1, project_s_delegated_races.id('issuer'))
+  for update
+$hold$) as locked(principal_id uuid)), 1::bigint,'deadline holder locks the exact issuer fence');
+select is(dblink_exec('race_waiter','begin'),'BEGIN','deadline waiter begins');
+select is(dblink_exec('race_waiter','set local statement_timeout = 700'),'SET',
+  'waiter sets a shorter statement deadline before submitting the booking');
+select throws_ok(format('select value from dblink(%L,%L) as remote(value jsonb)',
+    'race_waiter', (select commit_sql from delegated_timeout_attempt)),
+  'PT503','AUTHORITY_BUSY','the synthetic booking deadline returns the bounded busy response');
+select throws_ok($$select value from dblink('race_waiter','select 1') as remote(value integer)$$,
+  '25P02', null, 'the waiter transaction is aborted before retry');
+select is(dblink_exec('race_waiter','rollback'),'ROLLBACK','waiter rolls back the aborted transaction');
+select is(dblink_exec('race_holder','rollback'),'ROLLBACK','holder releases the issuer fence');
+
+select is((select count(*) from public.bookings b
+  where b.user_id = project_s_delegated_races.id('host') and b.start_time = a.slot_start),
+  0::bigint,'the deadline leaves no booking')
+from delegated_timeout_attempt a;
+select is((select count(*) from private.v2_booking_receipts r
+  where (r.instance_id, r.epoch, r.principal_id, r.mandate_id) =
+    (a.instance_id, a.epoch, a.principal_id, a.mandate_id)),
+  0::bigint,'the deadline leaves no receipt or one-use fence')
+from delegated_timeout_attempt a;
+select is((select state from private.v2_step_up_preparations where preparation_id = a.preparation_id),
+  'pending','the approved preparation remains available')
+from delegated_timeout_attempt a;
+select is((select event_sequence from private.v2_authority_principals p
+  where (p.instance_id, p.epoch, p.principal_id) = (a.instance_id, a.epoch, a.principal_id)),
+  a.event_sequence,'the deadline leaves the issuer audit sequence unchanged')
+from delegated_timeout_attempt a;
+
+create temporary table delegated_timeout_retry as
+select value from dblink('race_waiter',(select commit_sql from delegated_timeout_attempt))
+  as remote(value jsonb);
+select is(value #>> '{booking,status}','confirmed','retry with the same actor, preparation and key confirms')
+from delegated_timeout_retry;
+select is((select value from dblink('race_waiter',(select commit_sql from delegated_timeout_attempt))
+    as remote(value jsonb)), value,'exact replay returns the same receipt')
+from delegated_timeout_retry;
+select is((select count(*) from public.bookings b
+  where b.user_id = project_s_delegated_races.id('host') and b.start_time = a.slot_start),
+  1::bigint,'the retry and replay leave one durable booking')
+from delegated_timeout_attempt a;
+select is((select count(*) from private.v2_booking_receipts r
+  join private.v2_authority_events e on (e.instance_id,e.epoch,e.principal_id,e.sequence) =
+    (r.instance_id,r.epoch,r.principal_id,r.committed_sequence)
+  join private.v2_step_up_grants g on g.grant_id = r.step_up_grant_id
+  where (r.instance_id, r.epoch, r.principal_id, r.mandate_id) =
+    (a.instance_id, a.epoch, a.principal_id, a.mandate_id)
+    and r.preparation_id = a.preparation_id
+    and r.receipt_id = (retry.value->>'receiptId')::uuid and g.review_id = a.review_id
+    and e.action = 'booking_committed' and e.sequence = a.event_sequence + 1),
+  1::bigint,'one receipt links the approved grant to the next success audit event')
+from delegated_timeout_attempt a cross join delegated_timeout_retry retry;
+select is((select state from private.v2_step_up_preparations where preparation_id = a.preparation_id),
+  'invalidated','only the successful retry spends the preparation')
+from delegated_timeout_attempt a;
+
+select is((select event_sequence from private.v2_authority_principals p
+  where (p.instance_id, p.epoch, p.principal_id) = (a.instance_id, a.epoch, a.principal_id)),
+  a.event_sequence + 1,'the retry and replay append exactly one authority event')
+from delegated_timeout_attempt a;
 
 select is(dblink_disconnect('race_waiter'),'OK','independent race waiter disconnects');
 select is(dblink_disconnect('race_holder'),'OK','independent race holder disconnects');
