@@ -17,6 +17,14 @@ an empty authority instance. It never resets an existing database. Do not point
 it at customer data or treat an unavailable Docker engine as integration proof.
 CI runs it in the existing disposable database job.
 
+The suite also checks statement-timeout behavior in the owned PostgREST
+runtime. Two short-lived read-only functions run the same fixed wait. The
+direct SQL and unconfigured RPC controls must finish. The function carrying
+a shorter timeout must produce a PostgreSQL statement cancellation when called
+through PostgREST. The suite records the runtime and removes both functions.
+This evidence covers the database statement setting. [Draft PR #98](https://github.com/EP2-Git/project-s/pull/98)
+proposes a separate proof for a shared request deadline through the approval path.
+
 After those checks, a test-only listener binds `127.0.0.1` on an ephemeral port.
 It refuses actions until the locked empty-instance insert succeeds. Its origin
 is selected as the synthetic audience before any fixture principal context or

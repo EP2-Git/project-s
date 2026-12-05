@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createClient } from '@supabase/supabase-js';
 import { collectDoctor, parseEnv } from './lib/local-setup.mjs';
+import { provePostgrestStatementTimeout } from './lib/postgrest-statement-timeout-proof.mjs';
 import { PROJECT_S_MCP_PROTOCOL_VERSION, startProjectSActorMcpClient } from './lib/project-s-mcp-client.mjs';
 import { startStepUpHttpProof } from './lib/step-up-http-proof.mjs';
 
@@ -262,6 +263,17 @@ async function main() {
       and to_regprocedure('public.project_s_read_delegated_booking_receipt_v2(jsonb,uuid)') is not null)::text;`) === 'true');
     stage = 'empty instance before opening the test-only loopback listener';
     check(sql('select count(*) from private.v2_authority_instance;') === '0');
+    stage = 'owned PostgREST image and PostgreSQL version';
+    const rest = spawnSync('docker', [
+      'inspect', '--format', '{{.Config.Image}} {{.Image}}', 'supabase_rest_project-s-local',
+    ], { encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 4_096 });
+    check(!rest.error && rest.status === 0);
+    const image = rest.stdout.trim();
+    const databaseVersion = sql('show server_version_num;');
+    check(/^[-a-z\d./:_@]+ sha256:[a-f0-9]{64}$/i.test(image) && /^\d{6}$/.test(databaseVersion));
+    stage = 'PostgREST function statement-timeout compatibility';
+    await provePostgrestStatementTimeout({ sql, rpc });
+    console.log(`PostgREST statement timeout: fixed-delay SQL and RPC controls completed; configured RPC returned 57014; probe functions removed. Image ${image}; PostgreSQL ${databaseVersion}.`);
     if (browserRequested) {
       stage = 'guarded in-memory browser fixture build';
       const { buildStepUpBrowserAssets } = await import('./lib/step-up-browser-assets.mjs');
