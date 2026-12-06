@@ -251,12 +251,55 @@ select ok(pg_temp.exception_commit('main','key-main')=pg_temp.exception_value('r
 insert into exception_booking_fixture
 select 'approved-' || label,pg_temp.exception_approve(label)
 from unnest(array['expired','revoked','original-revoke','stale']) labels(label);
-update private.v2_step_up_grants set expires_at=issued_at+interval '1 microsecond'
-where grant_id=pg_temp.exception_id('grant-expired');
-update private.v2_step_up_preparations set expires_at=created_at+interval '1 microsecond'
-where preparation_id=pg_temp.exception_id('prep-expired');
+
+-- Sequence increments survive a rolled-back attempt. Record this checkpoint
+-- only if the approval is live and the provisional booking already exists.
+create temporary sequence exception_commit_late_attempts;
+create function pg_temp.delay_exception_commit_audit() returns trigger
+language plpgsql set search_path = pg_catalog as $$
+declare
+  approval_deadline timestamptz;
+  observed_at timestamptz;
+begin
+  if new.action = 'booking_committed'
+    and (new.instance_id, new.epoch, new.principal_id) =
+      (pg_temp.exception_id('instance'), 1, pg_temp.exception_id('owner-1'))
+  then
+    select expires_at into strict approval_deadline
+      from private.v2_step_up_grants where grant_id = pg_temp.exception_id('grant-expired');
+    observed_at := clock_timestamp();
+    if observed_at < approval_deadline and exists (
+      select 1 from public.bookings
+      where user_id = pg_temp.exception_id('host')
+        and start_time = pg_temp.exception_slot('13:30')::timestamptz
+        and status = 'confirmed'
+    ) then
+      perform nextval('pg_temp.exception_commit_late_attempts'::regclass);
+      perform pg_sleep(extract(epoch from (approval_deadline - observed_at
+        + interval '25 milliseconds'))::double precision);
+    end if;
+  end if;
+  return new;
+end;
+$$;
+create trigger exception_commit_delay_audit before insert on private.v2_authority_events
+for each row execute function pg_temp.delay_exception_commit_audit();
+with updated_grant as (
+  update private.v2_step_up_grants set expires_at = clock_timestamp() + interval '2 seconds'
+  where grant_id = pg_temp.exception_id('grant-expired') returning expires_at
+)
+update private.v2_step_up_preparations set expires_at = (select expires_at from updated_grant)
+where preparation_id = pg_temp.exception_id('prep-expired');
+insert into exception_booking_fixture values ('before-late-expiry',pg_temp.exception_snapshot());
 select throws_ok($$select pg_temp.exception_commit('expired','key-expired')$$,
-  'PT409','PREPARATION_STALE','an expired approved replacement cannot make a first commit');
+  'PT409','PREPARATION_STALE','expiry during the audit step aborts the exact approved booking');
+select ok((select is_called and last_value = 1 from pg_temp.exception_commit_late_attempts),
+  'one provisional booking reached the audit step while the approval was live');
+select is(pg_temp.exception_snapshot(),pg_temp.exception_value('before-late-expiry'),
+  'late expiry rolls back the booking, receipt, approval state and audit sequence');
+drop trigger exception_commit_delay_audit on private.v2_authority_events;
+select throws_ok($$select pg_temp.exception_commit('expired','key-expired')$$,
+  'PT409','PREPARATION_STALE','retrying the same request cannot revive an expired approval');
 
 select public.project_s_revoke_step_up_v2(pg_temp.exception_principal(),pg_temp.exception_review_id('revoked'),2);
 select throws_ok($$select pg_temp.exception_commit('revoked','key-revoked')$$,
