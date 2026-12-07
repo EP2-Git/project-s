@@ -976,6 +976,50 @@ async function main() {
       and p.preparation_id=${literal(linkedApproved.preparationId)} and p.state='invalidated' and p.summary is null;`) === '1');
     record();
 
+    stage = 'the original actor receives the same expired approval refusal across clients';
+    const expiringStepUp = await createPendingStepUp(slots[1].startAt);
+    const expiringReviewId = expiringStepUp.exact.reviewId;
+    const expiringApproval = await ownerClient.approve(expiringReviewId, {
+      expectedRevision: expiringStepUp.exact.revision, summaryDigest: expiringStepUp.exact.summaryDigest,
+    });
+    const { data: expiringStatus } = await actorClient.getStepUp(expiringReviewId);
+    check(expiringStatus.state === 'approved' && expiringStatus.preparationId === expiringApproval.preparationId);
+    const expiredInput = { preparationId: expiringStatus.preparationId, idempotencyKey: randomUUID() };
+    const issuerScope = `instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)}`;
+    // Backdate only the matching approval's expiry in this disposable fixture.
+    check(sql(`with expired_grant as (
+      update private.v2_step_up_grants set expires_at=issued_at+interval '1 microsecond'
+        where ${issuerScope} and review_id=${literal(expiringReviewId)} and state='active'
+        returning grant_id,expires_at
+    ), expired_preparation as (
+      update private.v2_step_up_preparations p set expires_at=g.expires_at from expired_grant g
+        where p.grant_id=g.grant_id and p.preparation_id=${literal(expiredInput.preparationId)} and p.state='pending'
+        returning p.expires_at
+    ) select count(*) from expired_preparation where expires_at<clock_timestamp();`) === '1');
+    check(sql(`select count(*) from private.v2_mandates where ${issuerScope}
+      and mandate_id=${literal(expiringStepUp.mandate.mandateId)} and expires_at>clock_timestamp();`) === '1');
+    const beforeExpiredRefusal = sql(`select event_sequence from private.v2_authority_principals where ${issuerScope};`);
+    check(Number(beforeExpiredRefusal) > 0);
+
+    const expiredHttp = await actorHttpProblem('bookings', `Bearer ${registered.credential}`, expiredInput,
+      409, 'PREPARATION_STALE');
+    const expiredSdk = await actorSdkProblem(() => actorClient.createBooking(expiredInput), 409, 'PREPARATION_STALE');
+    const { error: expiredMcp } = await callActorMcp(
+      'project_s_create_delegated_booking_v2', expiredInput, v2ProblemEnvelopeSchema, true);
+    check(Object.keys(expiredHttp).sort().join(',') === 'code,detail,status,title,type' &&
+      expiredHttp.detail === 'The prepared booking is no longer current.');
+    check(JSON.stringify(expiredSdk) === JSON.stringify(expiredHttp) &&
+      JSON.stringify(withoutRequestId(expiredMcp)) === JSON.stringify(expiredHttp));
+    check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)};`) === '0');
+    check(sql(`select count(*) from private.v2_booking_receipts where ${issuerScope}
+      and mandate_id=${literal(expiringStepUp.mandate.mandateId)};`) === '0');
+    check(sql(`select count(*) from private.v2_step_up_grants g join private.v2_step_up_preparations p using (grant_id)
+      where p.preparation_id=${literal(expiredInput.preparationId)} and g.state='active' and p.state='pending'
+      and g.expires_at=p.expires_at and p.expires_at<clock_timestamp();`) === '1');
+    check(sql(`select event_sequence from private.v2_authority_principals where ${issuerScope};`) === beforeExpiredRefusal);
+    httpRecord();
+    record();
+
     stage = 'approve a competing exact preparation for the slot before any commit';
     // Keep this distinct replacement for both the lost-slot and existing
     // profile-dependent deletion proof, without adding any authority events.
@@ -1244,8 +1288,8 @@ async function main() {
       (select action,count(*) as n from private.v2_authority_events
         where instance_id=${literal(binding.instanceId)} and epoch=1 group by action) as counts;`));
     const expectedAuditCounts = { actor_registered: 2, actor_revoked: 1, profile_reviewed: 2, profile_deleted: 1,
-      mandate_reviewed: 7, mandate_approved: 6, mandate_revoked: 2, preparation_created: 1,
-      step_up_requested: 5, step_up_approved: 4, step_up_revoked: 2, booking_committed: 1 };
+      mandate_reviewed: 8, mandate_approved: 7, mandate_revoked: 2, preparation_created: 1,
+      step_up_requested: 6, step_up_approved: 5, step_up_revoked: 2, booking_committed: 1 };
     check(Object.keys(auditCounts).sort().join(',') === Object.keys(expectedAuditCounts).sort().join(','));
     for (const action of Object.keys(expectedAuditCounts)) check(auditCounts[action] === expectedAuditCounts[action]);
     check(sql(`select count(*) from (select sequence,
