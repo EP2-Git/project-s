@@ -140,18 +140,40 @@ describe('pending-only step-up review', () => {
   });
 
   it('requires explicit same-action retry after contention rather than silently resubmitting', async () => {
-    const user = userEvent.setup();
-    const { client } = mount();
-    client.approve.mockRejectedValueOnce(new StepUpReviewClientError('busy', 1));
-    await ready();
-    await user.click(screen.getByRole('button', { name: 'Approve this request', exact: true }));
-    const retry = await screen.findByRole('button', { name: 'Retry the same approval', exact: true });
-    expect(retry).toBeDisabled();
-    await waitFor(() => expect(retry).toBeEnabled(), { timeout: 2_000 });
-    expect(client.approve).toHaveBeenCalledOnce();
-    await user.click(retry);
-    expect(client.approve).toHaveBeenCalledTimes(2);
-    expect(client.getReview).toHaveBeenCalledOnce();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const client = fixture();
+      client.approve.mockRejectedValueOnce(new StepUpReviewClientError('busy', 1));
+      await act(async () => { mount(client); });
+      const approve = screen.getByRole('button', { name: 'Approve this request', exact: true });
+      await act(async () => { fireEvent.click(approve); });
+      const retry = screen.getByRole('button', { name: 'Retry the same approval', exact: true });
+      expect(retry).toBeDisabled();
+
+      // The timer can wake before the wall clock reaches the retry deadline.
+      clock.mockReturnValue(start + 999);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(retry).toBeDisabled();
+      expect(client.approve).toHaveBeenCalledOnce();
+
+      clock.mockReturnValue(start + 1_000);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(retry).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Decline this request', exact: true })).toBeDisabled();
+      expect(client.approve).toHaveBeenCalledOnce();
+
+      await act(async () => { fireEvent.click(retry); });
+      expect(client.approve).toHaveBeenCalledTimes(2);
+      expect(client.approve.mock.calls[1]?.slice(0, 2)).toEqual(client.approve.mock.calls[0]?.slice(0, 2));
+      expect(client.decline).not.toHaveBeenCalled();
+      expect(client.getReview).toHaveBeenCalledOnce();
+      expect(screen.getByRole('heading', { name: 'Approval recorded' })).toBeVisible();
+    } finally {
+      clock.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   for (const kind of ['slot_unavailable', 'outside_booking_window', 'unavailable'] as const) {
