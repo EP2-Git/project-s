@@ -156,8 +156,19 @@ function ActiveReview({ reviewId, client, onSignIn }: {
 
   const retryAt = (screen.phase === 'pending' || screen.phase === 'read_error') ? screen.retryAt : undefined;
   useEffect(() => {
-    if (retryAt === undefined || retryAt <= Date.now()) return;
-    const timer = window.setTimeout(() => updateClock((tick) => tick + 1), Math.min(retryAt - Date.now(), 2_147_483_647));
+    if (retryAt === undefined) return;
+    let timer: number;
+    const scheduleRefresh = () => {
+      const delay = Math.min(Math.max(0, retryAt - Date.now()), 2_147_483_647);
+      timer = window.setTimeout(() => {
+        if (Date.now() < retryAt) {
+          scheduleRefresh();
+        } else {
+          updateClock((tick) => tick + 1);
+        }
+      }, delay);
+    };
+    scheduleRefresh();
     return () => window.clearTimeout(timer);
   }, [retryAt]);
 
