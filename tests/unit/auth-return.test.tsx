@@ -160,26 +160,32 @@ describe('login and verification return journey', () => {
     expect(auth.signInWithPassword).not.toHaveBeenCalled();
   });
 
-  it.each(['/profile-settings', reviewDestination])('returns a manual sign-in to %s', async (destination) => {
-    drawAuth(loginFor(destination));
+  it.each([
+    ['/login', '/dashboard', '/signup', true],
+    [loginFor('/profile-settings'), '/profile-settings', '/signup' + searchFor('/profile-settings'), true],
+    [loginFor(reviewDestination), reviewDestination, '/signup' + searchFor(reviewDestination), false],
+    [loginFor('/authority/review#review=invalid'), '/dashboard', '/signup', true],
+  ] as const)('returns a manual sign-in from %s to %s', async (entry, destination, signupHref, showSuccess) => {
+    drawAuth(entry);
     await waitFor(() => expect(auth.getSession).toHaveBeenCalledOnce());
-    expect(screen.getByRole('link', { name: 'Sign up', exact: true })).toHaveAttribute(
-      'href', `/signup${searchFor(destination)}`,
-    );
+    expect(screen.getByRole('link', { name: 'Sign up', exact: true })).toHaveAttribute('href', signupHref);
     submitLogin();
     await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(destination));
     expect(auth.signInWithPassword).toHaveBeenCalledExactlyOnceWith({
       email: 'local-reviewer@example.invalid', password: 'Synthetic-local-password-Aa1!',
     });
+    expect(auth.success.mock.calls).toEqual(showSuccess ? [['Logged in successfully']] : []);
+    expect(auth.error).not.toHaveBeenCalled();
   });
 
   it('keeps the approved URL after a failed sign-in and resumes from it after a fresh mount', async () => {
     auth.signInWithPassword.mockResolvedValueOnce({ data: { session: null }, error: new Error('Invalid credentials') });
     const first = drawAuth(loginFor(reviewDestination));
     submitLogin();
-    await waitFor(() => expect(auth.error).toHaveBeenCalledWith(
+    await waitFor(() => expect(auth.error).toHaveBeenCalledExactlyOnceWith(
       'Unable to sign in. Check your credentials and try again.',
     ));
+    expect(auth.success).not.toHaveBeenCalled();
     const persistedUrl = screen.getByTestId('location').textContent!;
     expect(persistedUrl).toBe(loginFor(reviewDestination));
     expect(screen.getByRole('button', { name: 'Log in', exact: true })).toBeEnabled();
@@ -198,6 +204,8 @@ describe('login and verification return journey', () => {
     submitLogin();
     const verificationUrl = `/email-verification${searchFor(reviewDestination)}`;
     await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(verificationUrl));
+    expect(auth.error).toHaveBeenCalledExactlyOnceWith('Please verify your email address before logging in');
+    expect(auth.success).not.toHaveBeenCalled();
     expect(screen.getByLabelText('Account email', { exact: true })).toHaveValue('local-reviewer@example.invalid');
     const returnLink = screen.getByRole('link', { name: 'Return to login', exact: true });
     expect(returnLink).toHaveAttribute('href', loginFor(reviewDestination));

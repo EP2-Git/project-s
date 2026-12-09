@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, type Page, test } from '@playwright/test';
+import { expect, type APIResponse, type Page, test } from '@playwright/test';
 import { getBookingPageResponseSchema } from '@project-s/contracts';
 import { enabledCalendarDaySelector, nextMondayTarget } from '../helpers/booking-calendar-target';
 import {
@@ -266,12 +266,21 @@ test('a fresh host books with human approval while another signed-up host remain
 
     // Published booking-page data remains intentionally public to B. Strict
     // v1 parsing and canaries distinguish it from A's private table records.
-    const publicPageResponse = other.waitForResponse((response) => (
-      response.request().method() === 'GET'
-      && new URL(response.url()).pathname === `/api/v1/public/booking-pages/${identity}`
-    ));
+    let publicResponse: APIResponse | undefined;
+    await other.route((url) => url.pathname === `/api/v1/public/booking-pages/${identity}`, async (route) => {
+      if (route.request().method() !== 'GET') {
+        await route.fallback();
+        return;
+      }
+      // Keep the actual server response outside Chromium's navigation-scoped
+      // body cache while delivering it unchanged to the booking page.
+      const response = await route.fetch({ maxRedirects: 0 });
+      publicResponse ??= response;
+      await route.fulfill({ response });
+    });
     await other.goto(`${origin}/book/${identity}`);
-    const publicResponse = await publicPageResponse;
+    await expect(other.getByRole('heading', { name: `Book time with ${hostName} Ready` })).toBeVisible();
+    if (!publicResponse) throw new Error('The booking page did not request the public booking API.');
     expect(publicResponse.ok()).toBe(true);
     const published = getBookingPageResponseSchema.parse(await publicResponse.json());
     expect(published.data.username).toBe(identity);
@@ -282,7 +291,6 @@ test('a fresh host books with human approval while another signed-up host remain
     expect(publishedJson).not.toContain(ownerBefore.ownerId);
     expect(publishedJson).not.toContain(ownerBefore.bookings[0].id);
     expect(publishedJson).not.toContain(privateDateMarker);
-    await expect(other.getByRole('heading', { name: `Book time with ${hostName} Ready` })).toBeVisible();
 
     await other.goto(`${origin}/dashboard`);
     await expect(otherSetup.getByRole('heading', { name: 'Your setup is saved' })).toBeVisible();

@@ -12,7 +12,8 @@
     "types": ["node", "vitest/globals"],
     "baseUrl": ".",
     "paths": {
-      "@project-s/contracts": ["../contracts/src/index.ts"]
+      "@project-s/contracts": ["../contracts/src/index.ts"],
+      "@project-s/contracts/v2": ["../contracts/src/v2/index.ts"]
     }
   },
   "include": ["src/**/*.ts", "tests/**/*.ts", "vitest.config.ts", "../contracts/src/**/*.ts"]

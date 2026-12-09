@@ -44,11 +44,38 @@ This server intentionally does not implement the legacy `initialize`-session era
 
 See [agent-confirmation-flow.md](agent-confirmation-flow.md) for the complete state transition.
 
+## Synthetic delegated booking
+
+The separate actor launcher runs against the
+[guarded disposable authority listener](live-step-up-http-proof.md). Build the
+workspace packages first with `npm run build:packages`. Configure the local MCP
+client to launch `node packages/mcp-server/src/actor-bin.mjs` from the checkout.
+Set `PROJECT_S_ACTOR_ORIGIN` to the listener's loopback origin and supply the
+issued actor credential through trusted process configuration as
+`PROJECT_S_ACTOR_CREDENTIAL`. The disposable proof creates both values and
+starts the subprocess itself.
+
+The actor launcher discovers four v2 tools:
+
+- `project_s_prepare_delegated_booking_v2` prepares one exact request or returns
+  the review link when human approval is required.
+- `project_s_get_delegated_step_up_v2` checks the review by its ID for the same actor.
+- `project_s_create_delegated_booking_v2` commits a preparation with a caller-owned
+  retry key.
+- `project_s_get_delegated_receipt_v2` retrieves a receipt by its ID for the same actor.
+
+These calls share the existing typed SDK and HTTP authority checks. The process
+passes the same actor credential on each call. For an uncertain commit, send
+the original preparation and retry key again. The guarded listener verifies
+authority and makes the scheduling decision. Standard application routing and
+issuer controls remain gated.
+
 ## Verification
 
-Run the dependency-free protocol suite:
+Build the workspace and run the protocol and actor adapter suites:
 
 ```powershell
+npm run build:packages
 node --test packages/mcp-server/tests/*.test.mjs
 ```
 

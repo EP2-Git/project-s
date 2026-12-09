@@ -81,9 +81,34 @@ The [private step-up review HTTP foundation](docs/private-step-up-review-http.md
 adds a strict owner-only review response and an unwired authenticated read
 handler. The issuer approval screen and served v2 transport remain required.
 
-The proposed [booking approval experience](docs/rfcs/booking-approval-experience.md)
-sets out the status, decline and requester-display decisions needed for that
-screen. These additions require explicit review and are not accepted contracts.
+The [private step-up action HTTP foundation](docs/private-step-up-actions-http.md)
+adds separately constructed exact approve/revoke handlers using the existing
+reviewed controls. No action endpoint or issuer interface is enabled.
+
+The [pending approval review component](docs/pending-step-up-review-ui.md) adds
+phone/keyboard review and exact action retry using those accepted contracts.
+Its synthetic browser fixture proves the component/client, not a served
+approval link; application routing and enablement remain unavailable.
+
+The [live step-up HTTP proof](docs/live-step-up-http-proof.md) joins that client
+to the existing factories, fresh local Auth and SQL through a disposable
+loopback listener. Browser account wiring, normal routing and explicit
+synthetic enablement remain required for the ordinary application. Its optional
+disposable browser proof joins actual sign-in, auth return and review screens,
+phone/keyboard use and exact retry to that same private boundary without enabling
+normal routes. Independent usability evaluation remains open.
+
+The [private agent continuation proof](docs/live-step-up-http-proof.md#the-original-agent-resumes-the-approved-request)
+starts with the original agent's authenticated preparation or request for
+approval. It connects browser approval to the agent's lookup, booking and receipt
+recovery through the same disposable HTTP listener. The proof recovers a lost
+commit response and refuses a slot taken after approval.
+The normal application and agent routes remain gated.
+
+The proposed [booking approval status and requester display](docs/rfcs/booking-approval-experience.md)
+asks whether the signed-in owner can see minimal outcomes on reopening a link
+and the registered agent's name while the request is pending. These disclosure
+choices require explicit review before implementation.
 
 ## Later — 0.3.0-prealpha: Bilateral agent proof
 

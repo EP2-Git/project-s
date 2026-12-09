@@ -48,8 +48,9 @@ npm run test:parity
 npm run test:parity:edge
 ```
 
-These doubles do not prove a served HTTP endpoint, independent usability or a
-new live Auth-to-HTTP integration. Existing SQL/Auth tests remain separate
-evidence. The genuine issuer screen, remaining authenticated transport wiring,
-reviewed synthetic enablement, approve/decline outcomes and agent continuation
-are still required. Deployment and real-user retention remain separately gated.
+The [connected approval proof](live-step-up-http-proof.md) separately exercises
+the pending screen through disposable HTTP, Auth and SQL, including normal
+sign-in, exact approve and decline, and actor continuation. The
+[approval status proposal](rfcs/booking-approval-experience.md) covers the
+missing owner-visible outcomes on reload. Independent usability evaluation,
+ordinary route enablement and real-user operation remain separate gates.

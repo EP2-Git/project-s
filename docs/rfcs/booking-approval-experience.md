@@ -1,7 +1,8 @@
-# Booking approval experience: status, decline and requester display
+# Booking approval status and requester display
 
-- **Status: Proposed; explicit maintainer design review required.**
+- **Proposed. Explicit maintainer design review required.**
 - Date: 2026-11-20
+- Updated: 2026-12-09
 - Tracks: [#17](https://github.com/EP2-Git/project-s/issues/17)
 - Builds on [ADR 0003](../adr/0003-authority-provider-bounded-mandates.md),
   [ADR 0004](../adr/0004-bounded-mandate-implementation.md) and the
@@ -11,21 +12,24 @@
 
 ## Decision requested
 
-Approve the additive owner-visible status and requester-label projection in A
-and C, or identify the part to change. B records the screen's presentation of
-the already-accepted C2 actions; it does not reopen their kernel semantics or
-ask for the same authority approval again. The three recommendations form one
-bounded screen-design package:
+1. **A. Show the signed-in owner what happened when they reopen the link.**
+   The screen can show that the request is waiting, that approval is recorded
+   until a deadline, or that the request is closed. Give a specific closed
+   reason only when the server can prove it.
+2. **C. Show who asked while the request is waiting for a decision.** Display
+   the name the account owner assigned to the registered agent. The name helps
+   the owner recognize the requester. Server records establish its permissions.
 
-| Choice | Recommended behavior | Consequence |
-| --- | --- | --- |
-| A. Reopening a request | Add a minimal owner-authenticated status read, separate from the existing pending-details read. | A reload or lost reply can be reconciled without restoring deleted personal details or pretending an approval is a booking. |
-| B. Approve and decline | Approve uses the existing exact one-use replacement. **Decline this request** revokes only this pending exception. | Approval replaces the original unused one-booking permission. Declining the pending exception leaves that original permission intact if it is otherwise usable; it does not block all future requests. |
-| C. Who is asking | Display the server-resolved registered agent label while the request is usable, clearly described as a name assigned by the account owner. | The label helps people recognize the request but is not verified identity, an agent's explanation, or authority evidence. |
+A includes one disclosure decision. The recommendation lets the current owner
+see that this exact approval was used even after the agent credential is
+revoked, as long as existing retained records still prove it. That message
+reports past use. The actor's receipt stays on its own access-controlled path,
+and the approval screen makes no claim about the booking's current state. The
+narrower option is to show a generic unavailable state after credential revocation.
 
-Acceptance would authorize implementing this presentation/status contract and
-its proof. The separate synthetic enablement and full-pipeline gates in ADR 0004
-would remain in force. A green documentation PR is not design acceptance.
+Review A and C against this proposal. B describes the existing C2 approve and
+decline actions. An accepted decision and its proof would precede the separate
+synthetic enablement review in ADR 0004.
 
 ## Why the screen needs a decision now
 
@@ -47,10 +51,14 @@ Revocation can also follow other authority changes, so `revoked` alone does not
 prove that a person clicked Decline. Preparation deduplication applies while a
 review is pending; it does not establish permanent refusal of future requests.
 
-The served v2 transport, actor step-up status adapter and genuine issuer screen
-are still missing. The existing Authority Lab is synthetic. The v1 booking
-review can supply layout ideas, but its challenge/confirmation mechanism cannot
-be used as v2 authority.
+The [connected approval proof](../live-step-up-http-proof.md) uses normal
+sign-in, the exact review, phone-sized approval and desktop keyboard decline
+against disposable Auth and SQL. It exercises the original actor's continuation,
+commit and receipt recovery through private HTTP, the typed SDK and local MCP.
+The same-action retry after a busy response is covered by
+[PR #102](https://github.com/EP2-Git/project-s/pull/102). On reload, the owner
+still gets generic unavailable recovery for a closed request. The ordinary
+application approval link still requires a separate enablement review.
 
 ## A. Minimal status without reopening the private snapshot
 
@@ -69,8 +77,9 @@ historical exact commit after the actor credential is revoked; it must not
 restore that credential's receipt access or enable another action. Pending and
 usable-approved states require the relevant live supporting authority.
 
-The proposed response carries only the review reference, current CAS revision,
-server observation time and one discriminated state:
+The proposed response carries the review reference, server observation time and
+one of the following states. The existing pending-details response supplies the
+revision and digest used for actions.
 
 | State | Minimal state-specific data | What it establishes |
 | --- | --- | --- |
@@ -92,10 +101,11 @@ same scope/binding checks as the relevant operation:
    takes precedence over a later deadline but never proves the booking remains
    confirmed. If the original standing mandate consumed the shared budget
    elsewhere, this exception is `unavailable`, not an approval that was used.
-2. Distinguish a later genuine revocation from the expected supersession of the
-   original mandate by this exact review's replacement. The original mandate's
-   resulting revoked state must not close its valid approved grant. Prove the
-   review/grant/supersession chain; do not inspect that state label alone.
+2. Report `revoked` only when durable records prove that a revoke action targeted
+   this exact request or its replacement grant. A valid replacement supersedes
+   its original mandate as part of approval, so follow the review, grant and
+   supersession links before interpreting the original mandate's state. Handle
+   other changes to supporting authority as `unavailable`.
 3. Use the pending review deadline only while pending. Once approved, use the
    replacement grant/preparation deadline already bounded by the approval
    operation. The older pending-review deadline must not expire an otherwise
@@ -139,7 +149,7 @@ does not itself change them.
 
 ## B. Actions and clear outcomes
 
-The primary button stays **Approve this booking**. Before it, show the exact
+The primary button is **Approve this request**. Before it, show the exact
 person, host, meeting, date, start/end, duration, reviewed time zones and the
 server-recorded differences that require approval. Keep these visible to both
 first-time and experienced users. Show the permission consequence plainly:
@@ -174,12 +184,11 @@ same review ID, revision and digest; existing exact-retry rules remain
 authoritative. After reload, do not recreate permission or persist private
 snapshot data in browser storage to work around a missing status API.
 
-The original authenticated actor must use its separately authorized step-up
-status and original preparation/key/receipt path to resume. That accepted actor
-status path still needs implementation. The issuer account must not borrow
-actor credentials, receive another actor's receipt or mint a fresh key/approval
-to reconcile an uncertain result. A later confirmed receipt may be returned by
-the agent; only authoritative confirmation justifies **Booked**.
+The original authenticated actor resumes through its separately authorized
+step-up status and original preparation, retry key and receipt. That path is
+already proven in the disposable integration. The signed-in owner uses the
+proposed owner status to reconcile an uncertain approval. The original actor
+can separately report a confirmed booking from its authorized receipt.
 
 The first-party evaluation flow must stop this attempt after a closed/refused
 result, rather than automatically generating another review to work around
@@ -189,11 +198,10 @@ suppresses every future request from a third-party agent.
 
 ## C. Requester display and interaction baseline
 
-Resolve the label through this review's bound actor/credential, after ownership
-checks. Display it as escaped plain text under “Your registered agent”, with
-“A name you assigned to this agent.” Never treat a model-supplied name, rationale
-or header as that identity. Show why approval is needed from the allowlisted
-recorded differences, without claiming access to private agent reasoning.
+While status is `pending`, resolve the label through this review's bound actor
+and credential after ownership and live authority checks. Display it as plain
+text under “Your registered agent”, with “A name you assigned to this agent.”
+Use the allowlisted, recorded differences to explain why approval is needed.
 
 Use the existing accessible cards, buttons, loading and recovery components.
 The first-time phone view should explain the action without requiring knowledge
@@ -230,8 +238,10 @@ revocation, used/cancelled bookings, repeated clicks, reload and service errors.
 Explicitly test an original standing booking consuming the shared budget before
 exception approval, valid same-review supersession, a replacement still usable
 after the older pending deadline, and same-review historical usage after
-payload cleanup or credential revocation. Missing consumed-record linkage must
-fail closed; an unused request must not require a commit receipt.
+payload cleanup or credential revocation. Test that exact-request revocation
+and a supporting record change produce the correct distinct outcomes. Missing
+consumed-record linkage must fail closed. An unused request needs live supporting
+authority and has no commit receipt to inspect.
 
 Rollback disables the new surface without restoring revoked permission,
 deleting fences or recreating bookings. Independent user evaluation remains

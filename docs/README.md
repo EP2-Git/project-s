@@ -58,6 +58,16 @@ local data while evaluating it.
 - [Private step-up review HTTP foundation](private-step-up-review-http.md) —
   authenticated owner-only review serialization and an unwired read handler;
   no endpoint or approval screen is enabled.
+- [Private step-up action HTTP foundation](private-step-up-actions-http.md) —
+  separately constructed exact approve/revoke handlers and bounded input;
+  read access does not add controls or enable routes.
+- [Pending approval review component](pending-step-up-review-ui.md) —
+  phone/keyboard review, exact action retry and a bounded private client;
+  component/fixture proof only, with the application route still unavailable.
+- [Live step-up HTTP proof](live-step-up-http-proof.md) — guarded disposable
+  client and real-sign-in browser journeys through HTTP/Auth/SQL, including
+  response loss after approval and exact retry;
+  no normal application route or synthetic enablement.
 - [Private delegated booking commit](private-delegated-booking-commit.md) —
   standing-mandate commit, one-use budget and caller-bound receipt. Delegated
   routes and the approval interface still require enablement review.
@@ -115,9 +125,9 @@ local data while evaluating it.
   specifies the credential, v2 contract, step-up, lock and synthetic retention
   choices. C1-C4 are accepted in [ADR 0004](adr/0004-bounded-mandate-implementation.md);
   implementation/proof and enablement remain gated. It does not reopen D1-D5.
-- [Booking approval experience](rfcs/booking-approval-experience.md) proposes
-  owner-visible status, exact decline scope and requester display. It requires
-  explicit design review before implementation; no screen or route is enabled.
+- [Booking approval status and requester display](rfcs/booking-approval-experience.md)
+  proposes minimal owner-visible outcomes on reopening a request and a registered
+  requester label while pending. It requires explicit design review.
 - [0.1.1 repository operations evidence](repository-evidence-0.1.1-prealpha.md)
   records the public draft, taxonomy, milestones, Issues, Discussions, and
   remaining manual gates.

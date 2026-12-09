@@ -3,8 +3,11 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createClient } from '@supabase/supabase-js';
 import { collectDoctor, parseEnv } from './lib/local-setup.mjs';
+import { provePostgrestStatementTimeout } from './lib/postgrest-statement-timeout-proof.mjs';
+import { PROJECT_S_MCP_PROTOCOL_VERSION, startProjectSActorMcpClient } from './lib/project-s-mcp-client.mjs';
+import { startStepUpHttpProof } from './lib/step-up-http-proof.mjs';
 
-// This proof owns only disposable, synthetic fixtures. It never enables a route,
+// This proof owns only disposable, synthetic fixtures. It never enables an app route,
 // resets a stack, accepts a remote endpoint or prints credentials/PII/SQL errors.
 let stage = 'explicit disposable-test authorization';
 const check = (condition) => {
@@ -34,6 +37,8 @@ const waitForPermission = async (notBefore) => {
 
 async function main() {
   check(process.env.PROJECT_S_DISPOSABLE_AUTHORITY_TEST === '1');
+  const browserRequested = process.argv.length === 3 && process.argv[2] === '--browser';
+  check(process.argv.length === 2 || browserRequested);
   stage = 'owned local stack doctor';
   const doctor = await collectDoctor();
   if (!doctor.ok) {
@@ -86,8 +91,21 @@ async function main() {
     createMandateReview, approveMandate, getMandate, revokeMandate, getStepUpReview,
     approveStepUpReview, revokeStepUpReview,
   } = await import('../supabase/functions/_shared/mandateControls.ts');
-  const { prepareDelegatedBooking, commitDelegatedBooking, readDelegatedBookingReceipt } =
+  const { prepareDelegatedBooking, readDelegatedBookingReceipt } =
     await import('../supabase/functions/_shared/delegatedPreparations.ts');
+  const { createStepUpReviewHandler } = await import('../supabase/functions/_shared/stepUpReviewHttp.ts');
+  const { createStepUpActionHandler } = await import('../supabase/functions/_shared/stepUpActionHttp.ts');
+  const { createDelegatedStepUpHandler } = await import('../supabase/functions/_shared/delegatedStepUpHttp.ts');
+  const { createDelegatedBookingPrepareHandler, createDelegatedBookingCommitHandler,
+    createDelegatedBookingReceiptHandler } =
+    await import('../supabase/functions/_shared/delegatedBookingHttp.ts');
+  const { createStepUpReviewClient, StepUpReviewClientError, STEP_UP_REVIEW_RESPONSE_MAX_BYTES } =
+    await import('../src/services/stepUpReviewClient.ts');
+  const { readBoundedText } = await import('@project-s/contracts');
+  const { PROJECT_S_V2_CONTRACT_MEDIA_TYPE, v2CreateBookingResponseSchema, v2DelegatedStepUpResponseSchema,
+    v2PrepareBookingResponseSchema, v2ProblemEnvelopeSchema } = await import('@project-s/contracts/v2');
+  const { ProjectSTransportError } = await import('@project-s/sdk');
+  const { createProjectSActorClient, ProjectSActorApiError } = await import('@project-s/sdk/actor');
   const binding = { instanceId: randomUUID(), epoch: 1, audience: origin.origin };
   const removeFixtureBookings = (ids, ownerClause) => `
     delete from public.bookings where user_id in (${ids}) and id in (
@@ -97,6 +115,109 @@ async function main() {
   const clients = [];
   let configured = false;
   let failed = false;
+  let actorMcp;
+  let httpProof;
+  let browserAssets;
+  let browserProof;
+  let browserPassed = 0;
+  let browserSignedOut = false;
+  let dropApprovalFor;
+  let droppedResponses = 0;
+  let dropBookingResponse = false;
+  let droppedBookingResponses = 0;
+  let httpAuthCalls = 0;
+  let httpRpcCalls = 0;
+  let httpPassed = 0;
+  const httpRecord = () => { httpPassed += 1; };
+  const httpRefusal = async (operation, kind) => {
+    let error;
+    try { await operation(); } catch (caught) { error = caught; }
+    check(error instanceof StepUpReviewClientError && error.kind === kind);
+    return { kind: error.kind, message: error.message };
+  };
+  const httpClient = (user) => createStepUpReviewClient({
+    baseUrl: httpProof.origin, accessToken: user.authorization.slice('Bearer '.length),
+  });
+  const readActorResponse = async (response, credential, signal) => {
+    check(response.headers.get('cache-control') === 'no-store');
+    check(response.headers.get('content-type') === (response.ok ? PROJECT_S_V2_CONTRACT_MEDIA_TYPE : 'application/problem+json'));
+    const text = await readBoundedText(response.body, STEP_UP_REVIEW_RESPONSE_MAX_BYTES, {
+      declaredLength: response.headers.get('content-length'), signal,
+    });
+    check(!text.includes(credential) && !text.includes('booker@example.invalid') && !text.includes('Synthetic Booker') &&
+      !text.includes(binding.instanceId));
+    return text;
+  };
+  const actorClientFor = (credential) => createProjectSActorClient({
+    origin: httpProof.origin, credential,
+    fetch: async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      check(url.origin === httpProof.origin && request.headers.get('authorization') === `Bearer ${credential}`);
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]);
+      const response = await fetch(request, { signal });
+      if (response.ok) check(response.status === (url.pathname === '/api/v2/delegated/bookings' ? 201 : 200));
+      // Check the actual HTTP response independently of the SDK parser.
+      await readActorResponse(response.clone(), credential, signal);
+      return response;
+    },
+  });
+  const withoutRequestId = (problem) => {
+    const detail = { ...problem };
+    delete detail.requestId;
+    return detail;
+  };
+  const actorSdkProblem = async (operation, status, expectedCode) => {
+    let error;
+    try { await operation(); } catch (caught) { error = caught; }
+    check(error instanceof ProjectSActorApiError && error.responseStatus === status &&
+      error.problem.status === status && error.problem.code === expectedCode);
+    return withoutRequestId(error.problem);
+  };
+  const actorHttpProblem = async (path, authorization, input, status, expectedCode) => {
+    const signal = AbortSignal.timeout(10_000);
+    const response = await fetch(`${httpProof.origin}/api/v2/delegated/${path}`, {
+      redirect: 'error', credentials: 'omit', cache: 'no-store', signal,
+      ...(input === undefined ? {} : { method: 'POST', body: JSON.stringify(input) }),
+      headers: { authorization, ...(input === undefined ? {} : { 'content-type': PROJECT_S_V2_CONTRACT_MEDIA_TYPE }) },
+    });
+    check(response.status === status);
+    const text = await readActorResponse(response, authorization.slice('Bearer '.length), signal);
+    const { error } = v2ProblemEnvelopeSchema.parse(JSON.parse(text));
+    check(error.status === status && error.code === expectedCode);
+    return withoutRequestId(error);
+  };
+  const actorStepUpProblem = async (reviewId, authorization, status = 403) => {
+    const code = status === 401 ? 'AUTHENTICATION_REQUIRED' : 'FORBIDDEN';
+    const data = await actorHttpProblem(`step-ups/${reviewId}`, authorization, undefined, status, code);
+    check(!JSON.stringify(data).includes(reviewId));
+    return data;
+  };
+  const actorReceiptProblem = async (receiptId, authorization, status = 403) => {
+    const code = status === 401 ? 'AUTHENTICATION_REQUIRED' : 'FORBIDDEN';
+    const data = await actorHttpProblem(`receipts/${receiptId}`, authorization, undefined, status, code);
+    check(!JSON.stringify(data).includes(receiptId));
+    return data;
+  };
+  const httpProblem = async (reviewId, authorization, { method = 'GET', action = '', input, origin: requestOrigin } = {}) => {
+    const response = await fetch(`${httpProof.origin}/api/v2/authority/step-ups/${reviewId}${action}`, {
+      method, redirect: 'error', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(10_000),
+      headers: { authorization, ...(requestOrigin ? { origin: requestOrigin } : {}),
+        ...(input === undefined ? {} : { 'content-type': 'application/vnd.project-s.v2+json' }) },
+      ...(input === undefined ? {} : { body: JSON.stringify(input) }),
+    });
+    check(response.headers.get('content-type') === 'application/problem+json');
+    check(response.headers.get('cache-control') === 'no-store');
+    const text = await readBoundedText(response.body, STEP_UP_REVIEW_RESPONSE_MAX_BYTES, {
+      declaredLength: response.headers.get('content-length'), signal: AbortSignal.timeout(10_000),
+    });
+    const envelope = v2ProblemEnvelopeSchema.parse(JSON.parse(text));
+    check(envelope.error.status === response.status &&
+      !text.includes('booker@example.invalid') && !text.includes('Synthetic Booker') && !text.includes(authorization));
+    const problem = { ...envelope.error };
+    delete problem.requestId;
+    return problem;
+  };
   const profile = { name: '  Synthetic Booker  ', email: '  BOOKER@EXAMPLE.INVALID  ', guestTimeZone: 'America/Halifax' };
   let passed = 0;
   const record = () => { passed += 1; };
@@ -108,8 +229,9 @@ async function main() {
     const browser = client(values.ANON_KEY);
     clients.push(browser);
     const suffix = randomUUID().replaceAll('-', '');
+    const account = { email: `profile-proof-${suffix}@example.invalid`, password: `Synthetic-${randomUUID()}-aA1!` };
     const signed = await browser.auth.signUp({
-      email: `profile-proof-${suffix}@example.invalid`, password: `Synthetic-${randomUUID()}-aA1!`,
+      ...account,
       options: { data: { username: `pp-${suffix.slice(0, 20)}`, full_name: 'Synthetic authority principal', timezone: 'UTC' } },
     });
     // Register a successfully created user for cleanup even if no session was returned.
@@ -119,7 +241,7 @@ async function main() {
     const context = await authenticatePrincipal({ authorization, requestId: `profile-proof-${randomUUID()}`,
       transport: 'http', binding, auth: browser.auth });
     check(context.principalId === signed.data.user.id && context.subjectId === signed.data.user.id);
-    return { browser, authorization, context };
+    return { browser, authorization, context, account };
   };
   try {
     stage = 'required private preparation, step-up and receipt schema';
@@ -134,10 +256,72 @@ async function main() {
         and table_name='v2_booking_receipts' and column_name='step_up_preparation_id')
       and to_regprocedure('public.project_s_prepare_delegated_booking_v2(jsonb,uuid,uuid,jsonb)') is not null
       and to_regprocedure('public.project_s_get_step_up_review_v2(jsonb,uuid)') is not null
+      and to_regprocedure('public.project_s_get_delegated_step_up_v2(jsonb,uuid)') is not null
       and to_regprocedure('public.project_s_approve_step_up_v2(jsonb,uuid,uuid,uuid,bigint,text)') is not null
       and to_regprocedure('public.project_s_revoke_step_up_v2(jsonb,uuid,bigint)') is not null
       and to_regprocedure('public.project_s_commit_delegated_booking_v2(jsonb,uuid,uuid)') is not null
       and to_regprocedure('public.project_s_read_delegated_booking_receipt_v2(jsonb,uuid)') is not null)::text;`) === 'true');
+    stage = 'empty instance before opening the test-only loopback listener';
+    check(sql('select count(*) from private.v2_authority_instance;') === '0');
+    stage = 'owned PostgREST image and PostgreSQL version';
+    const rest = spawnSync('docker', [
+      'inspect', '--format', '{{.Config.Image}} {{.Image}}', 'supabase_rest_project-s-local',
+    ], { encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 4_096 });
+    check(!rest.error && rest.status === 0);
+    const image = rest.stdout.trim();
+    const databaseVersion = sql('show server_version_num;');
+    check(/^[-a-z\d./:_@]+ sha256:[a-f0-9]{64}$/i.test(image) && /^\d{6}$/.test(databaseVersion));
+    stage = 'PostgREST function statement-timeout compatibility';
+    await provePostgrestStatementTimeout({ sql, rpc });
+    console.log(`PostgREST statement timeout: fixed-delay SQL and RPC controls completed; configured RPC returned 57014; probe functions removed. Image ${image}; PostgreSQL ${databaseVersion}.`);
+    if (browserRequested) {
+      stage = 'guarded in-memory browser fixture build';
+      const { buildStepUpBrowserAssets } = await import('./lib/step-up-browser-assets.mjs');
+      browserAssets = await buildStepUpBrowserAssets({
+        supabaseUrl: origin.origin, supabasePublishableKey: values.ANON_KEY,
+      });
+    }
+    const httpOptions = {
+      binding,
+      auth: { getUser: (token) => { httpAuthCalls += 1; return server.auth.getUser(token); } },
+      rpc: (name, args) => { httpRpcCalls += 1; return rpc(name, args); },
+    };
+    const readHandler = createStepUpReviewHandler(httpOptions);
+    const actionHandler = createStepUpActionHandler(httpOptions);
+    const actorStepUpHandler = createDelegatedStepUpHandler({ binding, rpc });
+    const actorPrepareHandler = createDelegatedBookingPrepareHandler({ binding, rpc });
+    const actorCommitHandler = createDelegatedBookingCommitHandler({ binding, rpc });
+    const actorReceiptHandler = createDelegatedBookingReceiptHandler({ binding, rpc });
+    httpProof = await startStepUpHttpProof({
+      handler: (request) => {
+        if (!configured) return new Response('Synthetic proof is not configured.', { status: 503 });
+        const path = new URL(request.url).pathname;
+        if (path.startsWith('/api/v2/delegated/step-ups/')) return actorStepUpHandler(request);
+        if (path === '/api/v2/delegated/bookings/prepare') return actorPrepareHandler(request);
+        if (path === '/api/v2/delegated/bookings') return actorCommitHandler(request);
+        if (path.startsWith('/api/v2/delegated/receipts/')) return actorReceiptHandler(request);
+        return browserAssets?.handle(request) ??
+          (request.method === 'GET' ? readHandler(request) : actionHandler(request));
+      },
+      dropResponse: (request, response) => {
+        const path = new URL(request.url).pathname;
+        if (dropBookingResponse && request.method === 'POST' && response.status === 201 && path === '/api/v2/delegated/bookings') {
+          dropBookingResponse = false;
+          droppedBookingResponses += 1;
+          return true;
+        }
+        if (dropApprovalFor && request.method === 'POST' && response.status === 200 &&
+            path === `/api/v2/authority/step-ups/${dropApprovalFor}/approve`) {
+          dropApprovalFor = undefined;
+          droppedResponses += 1;
+          return true;
+        }
+        return false;
+      },
+    });
+    // Select the synthetic audience once, before the locked empty-instance
+    // insert or any fixture context. Never change an established instance.
+    binding.audience = httpProof.origin;
     stage = 'empty synthetic instance configuration';
     sql(`begin; lock table private.v2_authority_instance in exclusive mode;
       do $$begin if exists(select 1 from private.v2_authority_instance) then
@@ -236,6 +420,7 @@ async function main() {
     const instantAfter = (minutes) => new Date(clock + minutes * 60_000).toISOString().replace('Z', '000Z');
     const registered = await registerActorCredential({ context: await reauthenticate(a),
       label: 'Synthetic mandate actor', expiresAt: instantAfter(120), binding, rpc });
+    const actorClient = actorClientFor(registered.credential);
     const actorContext = await authenticateActor({ authorization: `Bearer ${registered.credential}`,
       requestId: `profile-proof-${randomUUID()}`, transport: 'http', binding, rpc });
     check(actorContext.principalId === a.context.principalId && actorContext.actorId === registered.actorId);
@@ -246,6 +431,31 @@ async function main() {
       notBefore: instantAfter(10), expiresAt: instantAfter(60),
     };
     record();
+
+    stage = 'real local actor MCP process discovers only its four delegated operations';
+    actorMcp = startProjectSActorMcpClient({ actorOrigin: httpProof.origin, credential: registered.credential });
+    const checkMcpPrivacy = (result) => {
+      const text = JSON.stringify(result);
+      check(!text.includes(registered.credential) && !text.includes('booker@example.invalid') &&
+        !text.includes('Synthetic Booker') && !text.includes(binding.instanceId));
+    };
+    const discovery = await actorMcp.discover();
+    const listing = await actorMcp.listTools();
+    checkMcpPrivacy(discovery);
+    checkMcpPrivacy(listing);
+    check(discovery.supportedVersions.length === 1 &&
+      discovery.supportedVersions[0] === PROJECT_S_MCP_PROTOCOL_VERSION &&
+      discovery.capabilities.tools.listChanged === false);
+    check(listing.tools.map(({ name }) => name).sort().join(',') === [
+      'project_s_create_delegated_booking_v2', 'project_s_get_delegated_receipt_v2',
+      'project_s_get_delegated_step_up_v2', 'project_s_prepare_delegated_booking_v2',
+    ].join(','));
+    const callActorMcp = async (tool, input, schema, isError = false) => {
+      const result = await actorMcp.callTool(tool, input);
+      checkMcpPrivacy(result);
+      check(result.isError === isError);
+      return schema.parse(result.structuredContent);
+    };
 
     stage = 'owner receives an exact normalized policy review and bounded deadline';
     const reviewStarted = Date.now();
@@ -389,53 +599,50 @@ async function main() {
       mandateId: preparationMandate.mandateId, username: host.data.username,
       meetingTypeId: meeting.data.id, startAt: slots[0].startAt,
     };
-    stage = 'real actor preparation derives exact private-safe no-hold metadata';
+    stage = 'real actor HTTP preparation derives exact private-safe no-hold metadata';
     const preparationStarted = Date.now();
-    const prepared = await prepareDelegatedBooking({ context: await reauthenticateActor(registered),
-      input: preparationInput, binding, rpc });
-    check(prepared.kind === 'prepared' && uuid(prepared.data.preparationId) && prepared.data.notHeld === true);
-    check(Object.keys(prepared.data).sort().join(',') === 'expiresAt,notHeld,preparationId,summary,summaryDigest');
-    check(Object.keys(prepared.data.summary).sort().join(',') ===
+    const { data: prepared } = await actorClient.prepareBooking(preparationInput);
+    check(uuid(prepared.preparationId) && prepared.notHeld === true);
+    check(Object.keys(prepared).sort().join(',') === 'expiresAt,notHeld,preparationId,summary,summaryDigest');
+    check(Object.keys(prepared.summary).sort().join(',') ===
       'endAt,guestTimeZone,hostDisplayName,hostTimeZone,meetingTypeId,meetingTypeTitle,startAt,username');
-    check(prepared.data.summary.username === host.data.username && prepared.data.summary.meetingTypeId === meeting.data.id &&
-      prepared.data.summary.hostDisplayName === host.data.full_name && prepared.data.summary.meetingTypeTitle === 'Synthetic authority meeting' &&
-      prepared.data.summary.startAt === slots[0].startAt && prepared.data.summary.endAt === slots[0].endAt &&
-      prepared.data.summary.hostTimeZone === 'UTC' && prepared.data.summary.guestTimeZone === profile.guestTimeZone);
-    check(/^[a-f0-9]{64}$/.test(prepared.data.summaryDigest) && Date.parse(prepared.data.expiresAt) > preparationStarted &&
-      Date.parse(prepared.data.expiresAt) <= Date.now() + 10 * 60_000 &&
-      Date.parse(prepared.data.expiresAt) <= Date.parse(preparationMandate.expiresAt));
-    check(!JSON.stringify(prepared).includes('booker@example.invalid') && !JSON.stringify(prepared).includes('Synthetic Booker') &&
-      !JSON.stringify(prepared).includes(registered.credential));
+    check(prepared.summary.username === host.data.username && prepared.summary.meetingTypeId === meeting.data.id &&
+      prepared.summary.hostDisplayName === host.data.full_name && prepared.summary.meetingTypeTitle === 'Synthetic authority meeting' &&
+      prepared.summary.startAt === slots[0].startAt && prepared.summary.endAt === slots[0].endAt &&
+      prepared.summary.hostTimeZone === 'UTC' && prepared.summary.guestTimeZone === profile.guestTimeZone);
+    check(/^[a-f0-9]{64}$/.test(prepared.summaryDigest) && Date.parse(prepared.expiresAt) > preparationStarted &&
+      Date.parse(prepared.expiresAt) <= Date.now() + 10 * 60_000 &&
+      Date.parse(prepared.expiresAt) <= Date.parse(preparationMandate.expiresAt));
     record();
 
-    stage = 'same authenticated intent reconciles original preparation without extending time';
-    const preparedRetry = await prepareDelegatedBooking({ context: await reauthenticateActor(registered),
-      input: preparationInput, binding, rpc });
+    stage = 'same authenticated HTTP intent reconciles original preparation without extending time';
+    const { data: preparedRetry } = await actorClient.prepareBooking(preparationInput);
     check(JSON.stringify(preparedRetry) === JSON.stringify(prepared));
+    const { data: mcpPrepared } = await callActorMcp(
+      'project_s_prepare_delegated_booking_v2', preparationInput, v2PrepareBookingResponseSchema);
+    check(JSON.stringify(mcpPrepared) === JSON.stringify(prepared));
     check(sql(`select count(*) from private.v2_delegated_preparations where instance_id=${literal(binding.instanceId)}
       and epoch=1 and principal_id=${literal(a.context.principalId)} and actor_id=${literal(registered.actorId)};`) === '1');
     record();
 
-    stage = 'valid public slot outside the mandate creates only a bounded step-up reference';
+    stage = 'HTTP preparation outside the mandate creates only a bounded step-up reference';
     const outsideInput = { ...preparationInput, startAt: slots[1].startAt };
     const stepStarted = Date.now();
-    const stepped = await prepareDelegatedBooking({ context: await reauthenticateActor(registered), input: outsideInput, binding, rpc });
-    check(stepped.kind === 'step_up_required' && uuid(stepped.stepUp.reviewId));
-    check(Object.keys(stepped.stepUp).sort().join(',') === 'expiresAt,reviewId,reviewUrl' &&
-      stepped.stepUp.reviewUrl === `${binding.audience}/authority/review#review=${stepped.stepUp.reviewId}`);
-    check(Date.parse(stepped.stepUp.expiresAt) > stepStarted && Date.parse(stepped.stepUp.expiresAt) <= Date.now() + 5 * 60_000 &&
-      Date.parse(stepped.stepUp.expiresAt) <= Date.parse(preparationMandate.expiresAt));
-    const steppedRetry = await prepareDelegatedBooking({ context: await reauthenticateActor(registered), input: outsideInput, binding, rpc });
+    const stepped = await actorSdkProblem(() => actorClient.prepareBooking(outsideInput), 428, 'STEP_UP_REQUIRED');
+    check(Object.keys(stepped).sort().join(',') === 'code,detail,status,stepUp,title,type');
+    const { reviewId, reviewUrl: initialReviewUrl, expiresAt: initialReviewExpiresAt } = stepped.stepUp;
+    check(uuid(reviewId) && initialReviewUrl === `${binding.audience}/authority/review#review=${reviewId}`);
+    check(Date.parse(initialReviewExpiresAt) > stepStarted && Date.parse(initialReviewExpiresAt) <= Date.now() + 5 * 60_000 &&
+      Date.parse(initialReviewExpiresAt) <= Date.parse(preparationMandate.expiresAt));
+    const steppedRetry = await actorSdkProblem(() => actorClient.prepareBooking(outsideInput), 428, 'STEP_UP_REQUIRED');
     check(JSON.stringify(steppedRetry) === JSON.stringify(stepped));
-    check(!JSON.stringify(stepped).includes('booker@example.invalid') && !JSON.stringify(stepped).includes('Synthetic Booker'));
     record();
 
-    const { reviewId } = stepped.stepUp;
     stage = 'own exact pending step-up review uses the reviewed profile and slot';
     const exactReview = await getStepUpReview({ context: await reauthenticate(a), reviewId, binding, rpc });
     check(Object.keys(exactReview).sort().join(',') === 'differences,exactSummary,expiresAt,reviewId,revision,state,summaryDigest' &&
       exactReview.reviewId === reviewId && exactReview.revision === 1 && exactReview.state === 'pending' &&
-      exactReview.expiresAt === stepped.stepUp.expiresAt && /^[a-f0-9]{64}$/.test(exactReview.summaryDigest));
+      exactReview.expiresAt === initialReviewExpiresAt && /^[a-f0-9]{64}$/.test(exactReview.summaryDigest));
     const { exactSummary, differences } = exactReview;
     check(Object.keys(exactSummary).sort().join(',') ===
       'email,endAt,guestTimeZone,hostDisplayName,hostTimeZone,meetingTypeId,meetingTypeTitle,name,startAt,username');
@@ -451,6 +658,78 @@ async function main() {
     const exactReviewRetry = await getStepUpReview({ context: await reauthenticate(a), reviewId, binding, rpc });
     check(JSON.stringify(exactReviewRetry) === JSON.stringify(exactReview));
     record();
+
+    stage = 'real owner client crosses HTTP and fresh Auth to the same SQL review';
+    const ownerClient = httpClient(a);
+    const otherClient = httpClient(b);
+    const beforeReadAuth = httpAuthCalls;
+    const beforeReadRpc = httpRpcCalls;
+    check(JSON.stringify(await ownerClient.getReview(reviewId)) === JSON.stringify(exactReview));
+    check(httpAuthCalls === beforeReadAuth + 1 && httpRpcCalls === beforeReadRpc + 1);
+    httpRecord();
+
+    stage = 'HTTP other-owner and missing review remain indistinguishable';
+    const foreignHttp = await httpProblem(reviewId, b.authorization);
+    const missingHttp = await httpProblem(randomUUID(), b.authorization);
+    check(foreignHttp.code === 'FORBIDDEN' && foreignHttp.status === 403 &&
+      JSON.stringify(foreignHttp) === JSON.stringify(missingHttp));
+    check(JSON.stringify(await httpRefusal(() => otherClient.getReview(reviewId), 'unavailable')) ===
+      JSON.stringify(await httpRefusal(() => otherClient.getReview(randomUUID()), 'unavailable')));
+    httpRecord();
+
+    stage = 'HTTP invalid and actor bearers cannot reach a principal RPC';
+    const beforeBadRpc = httpRpcCalls;
+    for (const token of ['synthetic-invalid-account-token', registered.credential]) {
+      const refusedClient = createStepUpReviewClient({ baseUrl: httpProof.origin, accessToken: token });
+      await httpRefusal(() => refusedClient.getReview(reviewId), 'authentication');
+      await httpRefusal(() => refusedClient.approve(reviewId,
+        { expectedRevision: 1, summaryDigest: exactReview.summaryDigest }), 'authentication');
+    }
+    check(httpRpcCalls === beforeBadRpc);
+    httpRecord();
+
+    stage = 'HTTP browser Origin and client context overrides fail before RPC';
+    const beforeOriginAuth = httpAuthCalls;
+    const beforeOriginRpc = httpRpcCalls;
+    const foreignOrigin = await httpProblem(reviewId, a.authorization, { origin: 'https://foreign.example.invalid' });
+    check(foreignOrigin.code === 'FORBIDDEN' && foreignOrigin.status === 403 &&
+      httpAuthCalls === beforeOriginAuth && httpRpcCalls === beforeOriginRpc);
+    const identityOverride = await httpProblem(reviewId, a.authorization, {
+      method: 'POST', action: '/approve', origin: binding.audience,
+      input: { expectedRevision: 1, summaryDigest: exactReview.summaryDigest, principalId: b.context.principalId },
+    });
+    check(identityOverride.code === 'VALIDATION_ERROR' && identityOverride.status === 400 && httpRpcCalls === beforeOriginRpc);
+    httpRecord();
+
+    stage = 'HTTP stale revision and digest are real SQL refusals without an approval';
+    const unchangedSequence = sql(`select event_sequence from private.v2_authority_principals
+      where instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)};`);
+    for (const input of [{ expectedRevision: 2, summaryDigest: exactReview.summaryDigest },
+      { expectedRevision: 1, summaryDigest: `${exactReview.summaryDigest[0] === '0' ? '1' : '0'}${exactReview.summaryDigest.slice(1)}` }]) {
+      const refused = await httpProblem(reviewId, a.authorization, {
+        method: 'POST', action: '/approve', origin: binding.audience, input,
+      });
+      check(refused.code === 'VERSION_CONFLICT' && refused.status === 409);
+    }
+    check(sql(`select event_sequence from private.v2_authority_principals
+      where instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)};`) === unchangedSequence);
+    check(sql(`select count(*) from private.v2_step_up_grants where review_id=${literal(reviewId)};`) === '0');
+    httpRecord();
+
+    if (browserRequested) {
+      stage = 'real phone sign-in returns to the same pending review and isolates another account';
+      const { startStepUpBrowserProof } = await import('./lib/step-up-browser-proof.mjs');
+      browserProof = await startStepUpBrowserProof({
+        origin: httpProof.origin, owner: a.account, other: b.account,
+        onStage: (label) => { stage = `real browser ${label}`; },
+      });
+      await browserProof.inspectPending({ reviewId, exactReview });
+      // Navigation, authentication and review never approve a request.
+      check(sql(`select count(*) from private.v2_step_up_grants where review_id=${literal(reviewId)};`) === '0');
+      check(sql(`select event_sequence from private.v2_authority_principals
+        where instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)};`) === unchangedSequence);
+      browserPassed += 1;
+    }
 
     stage = 'authenticated actor cannot read its principal exact review';
     calls = 0;
@@ -485,11 +764,13 @@ async function main() {
       input: { ...preparationInput, booker: { name: 'Synthetic Override', email: 'override@example.invalid' } },
       binding, rpc: observedRpc }), 'VALIDATION_ERROR', 400);
     check(calls === 0);
+    await actorHttpProblem('bookings/prepare', a.authorization, preparationInput, 401, 'AUTHENTICATION_REQUIRED');
     record();
 
     stage = 'real other-principal actor and mismatched credential binding cannot prepare';
     const otherActor = await registerActorCredential({ context: await reauthenticate(b), label: 'Synthetic other-principal actor',
       expiresAt: new Date(Date.now() + 60 * 60_000).toISOString().replace('Z', '000Z'), binding, rpc });
+    const foreignActorAuthorization = `Bearer ${otherActor.credential}`;
     const otherActorContext = await reauthenticateActor(otherActor);
     const foreignPreparation = await refusal(() => prepareDelegatedBooking({ context: otherActorContext,
       input: preparationInput, binding, rpc }), 'FORBIDDEN', 403);
@@ -498,6 +779,11 @@ async function main() {
     check(JSON.stringify(foreignPreparation) === JSON.stringify(missingPreparation));
     await refusal(async () => prepareDelegatedBooking({ context: { ...await reauthenticateActor(registered), actorId: randomUUID() },
       input: preparationInput, binding, rpc }), 'AUTHENTICATION_REQUIRED', 401);
+    const hiddenHttp = await actorHttpProblem('bookings/prepare', foreignActorAuthorization, preparationInput, 403, 'FORBIDDEN');
+    const absentHttp = await actorHttpProblem('bookings/prepare', foreignActorAuthorization,
+      { ...preparationInput, mandateId: randomUUID() }, 403, 'FORBIDDEN');
+    check(JSON.stringify(hiddenHttp) === JSON.stringify(absentHttp) &&
+      !JSON.stringify(hiddenHttp).includes(preparationInput.mandateId));
     record();
 
     stage = 'real anonymous and authenticated clients cannot invoke delegated preparation RPC';
@@ -516,9 +802,11 @@ async function main() {
     check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)};`) === '0');
     check(sql(`select count(*) from private.compute_free_slots_v1(${literal(host.data.username)},
       ${literal(meeting.data.id)},${literal(dateKey)}::date,'UTC',clock_timestamp())
-      where slot_start=${literal(slots[0].startAt)}::timestamptz;`) === '1');
+      where slot_start in (${literal(slots[0].startAt)}::timestamptz, ${literal(slots[1].startAt)}::timestamptz);`) === '2');
     check(sql(`select count(*) from private.v2_step_up_requests where instance_id=${literal(binding.instanceId)}
       and epoch=1 and principal_id=${literal(a.context.principalId)} and actor_id=${literal(registered.actorId)};`) === '1');
+    check(sql(`select count(*) from private.v2_step_up_grants where instance_id=${literal(binding.instanceId)}
+      and epoch=1 and review_id=${literal(reviewId)};`) === '0');
     check(sql(`select count(*) from (
       select to_jsonb(p) as payload from private.v2_delegated_preparations p where instance_id=${literal(binding.instanceId)} and epoch=1
       union all select to_jsonb(s) from private.v2_step_up_requests s where instance_id=${literal(binding.instanceId)} and epoch=1
@@ -568,11 +856,28 @@ async function main() {
 
     stage = 'exact approval replaces the original mandate with one fresh bounded preparation';
     const stepUpApprovalStarted = Date.now();
-    const stepUpApproved = await approveStepUpReview({ context: await reauthenticate(a), reviewId,
-      input: stepUpApproval, binding, rpc });
+    dropApprovalFor = reviewId;
+    const beforeLostAuth = httpAuthCalls;
+    const beforeLostRpc = httpRpcCalls;
+    await httpRefusal(() => ownerClient.approve(reviewId, stepUpApproval), 'uncertain');
+    check(droppedResponses === 1 && dropApprovalFor === undefined &&
+      httpAuthCalls === beforeLostAuth + 1 && httpRpcCalls === beforeLostRpc + 1);
+    const committedApproval = JSON.parse(sql(`select jsonb_build_object('preparationId',p.preparation_id,
+      'expiresAt',private.v2_mandate_instant(p.expires_at))
+      from private.v2_step_up_grants g join private.v2_step_up_preparations p on p.grant_id=g.grant_id
+      where g.review_id=${literal(reviewId)} and g.instance_id=${literal(binding.instanceId)} and g.epoch=1
+      and g.principal_id=${literal(a.context.principalId)};`));
+    const lostSequence = sql(`select event_sequence from private.v2_authority_principals
+      where instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)};`);
+    const stepUpApproved = await ownerClient.approve(reviewId, stepUpApproval);
+    check(stepUpApproved.preparationId === committedApproval.preparationId && stepUpApproved.expiresAt === committedApproval.expiresAt);
+    check(httpAuthCalls === beforeLostAuth + 2 && httpRpcCalls === beforeLostRpc + 2);
+    check(sql(`select event_sequence from private.v2_authority_principals
+      where instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)};`) === lostSequence);
+    httpRecord();
     check(Object.keys(stepUpApproved).sort().join(',') === 'expiresAt,preparationId,reviewId,state' &&
       stepUpApproved.reviewId === reviewId && stepUpApproved.state === 'approved' && uuid(stepUpApproved.preparationId) &&
-      stepUpApproved.preparationId !== prepared.data.preparationId);
+      stepUpApproved.preparationId !== prepared.preparationId);
     check(Date.parse(stepUpApproved.expiresAt) > stepUpApprovalStarted &&
       Date.parse(stepUpApproved.expiresAt) <= Date.now() + 5 * 60_000 &&
       Date.parse(stepUpApproved.expiresAt) <= Date.parse(preparationMandate.expiresAt));
@@ -585,7 +890,7 @@ async function main() {
       and g.state='active' and g.revision=1 and p.state='pending'
       and p.preparation_id=${literal(stepUpApproved.preparationId)} and p.provider='principal_step_up' and p.provider_version=1
       and p.expires_at=g.expires_at and p.expires_at=${literal(stepUpApproved.expiresAt)}::timestamptz;`) === '1');
-    check(sql(`select count(*) from private.v2_delegated_preparations where preparation_id=${literal(prepared.data.preparationId)}
+    check(sql(`select count(*) from private.v2_delegated_preparations where preparation_id=${literal(prepared.preparationId)}
       and state='invalidated' and summary is null;`) === '1');
     record();
 
@@ -614,7 +919,11 @@ async function main() {
       input: stepUpApproval, binding, rpc }), 'VERSION_CONFLICT', 409);
     record();
 
-    const createPendingStepUp = async (startAt = outsideInput.startAt) => {
+    const createPendingStepUp = async (
+      startAt = outsideInput.startAt,
+      requestApproval = async (input) =>
+        (await actorSdkProblem(() => actorClient.prepareBooking(input), 428, 'STEP_UP_REQUIRED')).stepUp,
+    ) => {
       const nextPolicy = { ...preparationPolicy,
         notBefore: new Date(Date.now() + 6_000).toISOString().replace('Z', '000Z') };
       const nextReview = await createMandateReview({ context: await reauthenticate(a), input: nextPolicy, binding, rpc });
@@ -622,22 +931,31 @@ async function main() {
         input: { expectedRevision: nextReview.revision, summaryDigest: nextReview.summaryDigest }, binding, rpc });
       await waitForPermission(nextPolicy.notBefore);
       const nextInput = { ...outsideInput, startAt, mandateId: nextMandate.mandateId };
-      const nextStep = await prepareDelegatedBooking({ context: await reauthenticateActor(registered), input: nextInput, binding, rpc });
-      check(nextStep.kind === 'step_up_required');
-      const nextExact = await getStepUpReview({ context: await reauthenticate(a), reviewId: nextStep.stepUp.reviewId, binding, rpc });
-      return { mandate: nextMandate, input: nextInput, exact: nextExact };
+      const stepUp = await requestApproval(nextInput);
+      const nextExact = await getStepUpReview({ context: await reauthenticate(a), reviewId: stepUp.reviewId, binding, rpc });
+      check(nextExact.expiresAt === stepUp.expiresAt && nextExact.exactSummary.startAt === startAt);
+      return { mandate: nextMandate, input: nextInput, exact: nextExact, stepUp };
     };
 
     stage = 'pending step-up revocation is idempotent and leaves original authority active';
     const linkedStepUp = await createPendingStepUp();
-    const pendingStepRevoke = await revokeStepUpReview({ context: await reauthenticate(a), reviewId: linkedStepUp.exact.reviewId,
-      input: { expectedRevision: 1 }, binding, rpc });
-    const pendingStepRevokeRetry = await revokeStepUpReview({ context: await reauthenticate(a), reviewId: linkedStepUp.exact.reviewId,
-      input: { expectedRevision: 1 }, binding, rpc });
+    if (browserProof) {
+      stage = 'real desktop keyboard declines the exact pending request';
+      await browserProof.decline({ reviewId: linkedStepUp.exact.reviewId, exactReview: linkedStepUp.exact });
+      check(sql(`select count(*) from private.v2_step_up_requests
+        where review_id=${literal(linkedStepUp.exact.reviewId)} and state='revoked' and revision=2;`) === '1');
+      check(sql(`select count(*) from private.v2_step_up_grants where review_id=${literal(linkedStepUp.exact.reviewId)};`) === '0');
+      browserPassed += 1;
+    }
+    const beforeDeclineAuth = httpAuthCalls;
+    const pendingStepRevoke = await ownerClient.decline(linkedStepUp.exact.reviewId, { expectedRevision: 1 });
+    const pendingStepRevokeRetry = await ownerClient.decline(linkedStepUp.exact.reviewId, { expectedRevision: 1 });
+    check(httpAuthCalls === beforeDeclineAuth + 2);
     check(pendingStepRevoke.state === 'revoked' && pendingStepRevoke.revision === 2 &&
       JSON.stringify(pendingStepRevoke) === JSON.stringify(pendingStepRevokeRetry));
     const pendingOriginal = await getMandate({ context: await reauthenticate(a), mandateId: linkedStepUp.mandate.mandateId, binding, rpc });
     check(pendingOriginal.state === 'active' && pendingOriginal.remainingUses === 1);
+    httpRecord();
     record();
 
     stage = 'revoking the original superseded mandate closes its unused replacement';
@@ -658,8 +976,54 @@ async function main() {
       and p.preparation_id=${literal(linkedApproved.preparationId)} and p.state='invalidated' and p.summary is null;`) === '1');
     record();
 
-    stage = 'a distinct approved replacement remains live for profile-dependent deletion proof';
-    const deletionStepUp = await createPendingStepUp();
+    stage = 'the original actor receives the same expired approval refusal across clients';
+    const expiringStepUp = await createPendingStepUp(slots[1].startAt);
+    const expiringReviewId = expiringStepUp.exact.reviewId;
+    const expiringApproval = await ownerClient.approve(expiringReviewId, {
+      expectedRevision: expiringStepUp.exact.revision, summaryDigest: expiringStepUp.exact.summaryDigest,
+    });
+    const { data: expiringStatus } = await actorClient.getStepUp(expiringReviewId);
+    check(expiringStatus.state === 'approved' && expiringStatus.preparationId === expiringApproval.preparationId);
+    const expiredInput = { preparationId: expiringStatus.preparationId, idempotencyKey: randomUUID() };
+    const issuerScope = `instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)}`;
+    // Backdate only the matching approval's expiry in this disposable fixture.
+    check(sql(`with expired_grant as (
+      update private.v2_step_up_grants set expires_at=issued_at+interval '1 microsecond'
+        where ${issuerScope} and review_id=${literal(expiringReviewId)} and state='active'
+        returning grant_id,expires_at
+    ), expired_preparation as (
+      update private.v2_step_up_preparations p set expires_at=g.expires_at from expired_grant g
+        where p.grant_id=g.grant_id and p.preparation_id=${literal(expiredInput.preparationId)} and p.state='pending'
+        returning p.expires_at
+    ) select count(*) from expired_preparation where expires_at<clock_timestamp();`) === '1');
+    check(sql(`select count(*) from private.v2_mandates where ${issuerScope}
+      and mandate_id=${literal(expiringStepUp.mandate.mandateId)} and expires_at>clock_timestamp();`) === '1');
+    const beforeExpiredRefusal = sql(`select event_sequence from private.v2_authority_principals where ${issuerScope};`);
+    check(Number(beforeExpiredRefusal) > 0);
+
+    const expiredHttp = await actorHttpProblem('bookings', `Bearer ${registered.credential}`, expiredInput,
+      409, 'PREPARATION_STALE');
+    const expiredSdk = await actorSdkProblem(() => actorClient.createBooking(expiredInput), 409, 'PREPARATION_STALE');
+    const { error: expiredMcp } = await callActorMcp(
+      'project_s_create_delegated_booking_v2', expiredInput, v2ProblemEnvelopeSchema, true);
+    check(Object.keys(expiredHttp).sort().join(',') === 'code,detail,status,title,type' &&
+      expiredHttp.detail === 'The prepared booking is no longer current.');
+    check(JSON.stringify(expiredSdk) === JSON.stringify(expiredHttp) &&
+      JSON.stringify(withoutRequestId(expiredMcp)) === JSON.stringify(expiredHttp));
+    check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)};`) === '0');
+    check(sql(`select count(*) from private.v2_booking_receipts where ${issuerScope}
+      and mandate_id=${literal(expiringStepUp.mandate.mandateId)};`) === '0');
+    check(sql(`select count(*) from private.v2_step_up_grants g join private.v2_step_up_preparations p using (grant_id)
+      where p.preparation_id=${literal(expiredInput.preparationId)} and g.state='active' and p.state='pending'
+      and g.expires_at=p.expires_at and p.expires_at<clock_timestamp();`) === '1');
+    check(sql(`select event_sequence from private.v2_authority_principals where ${issuerScope};`) === beforeExpiredRefusal);
+    httpRecord();
+    record();
+
+    stage = 'approve a competing exact preparation for the slot before any commit';
+    // Keep this distinct replacement for both the lost-slot and existing
+    // profile-dependent deletion proof, without adding any authority events.
+    const deletionStepUp = await createPendingStepUp(slots[2].startAt);
     const deletionApproved = await approveStepUpReview({ context: await reauthenticate(a), reviewId: deletionStepUp.exact.reviewId,
       input: { expectedRevision: deletionStepUp.exact.revision, summaryDigest: deletionStepUp.exact.summaryDigest }, binding, rpc });
     check(sql(`select count(*) from private.v2_step_up_grants where review_id=${literal(deletionStepUp.exact.reviewId)}
@@ -667,26 +1031,141 @@ async function main() {
     check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)};`) === '0');
     record();
 
-    stage = 'live actor commits one separately approved exact exception and recovers the receipt';
-    const bookingStepUp = await createPendingStepUp(slots[2].startAt);
-    const bookingApproved = await approveStepUpReview({ context: await reauthenticate(a),
-      reviewId: bookingStepUp.exact.reviewId,
-      input: { expectedRevision: bookingStepUp.exact.revision, summaryDigest: bookingStepUp.exact.summaryDigest },
-      binding, rpc });
-    const bookingInput = { preparationId: bookingApproved.preparationId, idempotencyKey: randomUUID() };
-    const receipt = await commitDelegatedBooking({ context: await reauthenticateActor(registered),
-      input: bookingInput, binding, rpc });
-    check(uuid(receipt.receiptId) && receipt.booking.startAt === slots[2].startAt &&
+    stage = 'local actor MCP requests the same approval link used by the browser';
+    const bookingStepUp = await createPendingStepUp(slots[2].startAt, async (input) => {
+      const { error } = await callActorMcp(
+        'project_s_prepare_delegated_booking_v2', input, v2ProblemEnvelopeSchema, true);
+      check(error.code === 'STEP_UP_REQUIRED' && error.status === 428 && error.stepUp);
+      return error.stepUp;
+    });
+    const { reviewId: bookingReviewId, reviewUrl, expiresAt: reviewExpiresAt } = bookingStepUp.stepUp;
+    check(reviewUrl === `${httpProof.origin}/authority/review#review=${bookingReviewId}`);
+    const sdkStepUp = await actorSdkProblem(() => actorClient.prepareBooking(bookingStepUp.input), 428, 'STEP_UP_REQUIRED');
+    check(JSON.stringify(sdkStepUp.stepUp) === JSON.stringify(bookingStepUp.stepUp));
+
+    stage = 'requesting actor receives only its pending continuation status';
+    const { data: pendingStatus } = await actorClient.getStepUp(bookingReviewId);
+    const { data: mcpPending } = await callActorMcp(
+      'project_s_get_delegated_step_up_v2', { reviewId: bookingReviewId }, v2DelegatedStepUpResponseSchema);
+    check(JSON.stringify(mcpPending) === JSON.stringify(pendingStatus));
+    check(pendingStatus.state === 'pending' && pendingStatus.reviewId === bookingReviewId && pendingStatus.expiresAt === reviewExpiresAt &&
+      Object.keys(pendingStatus).sort().join(',') === 'expiresAt,reviewId,state');
+    const foreignStatus = await actorStepUpProblem(bookingReviewId, foreignActorAuthorization);
+    const absentStatus = await actorStepUpProblem(randomUUID(), foreignActorAuthorization);
+    check(JSON.stringify(foreignStatus) === JSON.stringify(absentStatus));
+    await actorStepUpProblem(bookingReviewId, a.authorization, 401);
+    let browserOriginalApproval;
+    if (browserProof) {
+      stage = 'real browser approval commits before its response is lost';
+      dropApprovalFor = bookingReviewId;
+      const beforeBrowserDrop = droppedResponses;
+      const attempt = await browserProof.approveLost({
+        reviewId: bookingReviewId, reviewUrl, exactReview: bookingStepUp.exact,
+      });
+      check(droppedResponses === beforeBrowserDrop + 1 && dropApprovalFor === undefined);
+      const beforeRetry = sql(`select jsonb_build_object('preparationId',p.preparation_id,
+        'expiresAt',private.v2_mandate_instant(p.expires_at),'sequence',a.event_sequence)::text
+        from private.v2_step_up_grants g join private.v2_step_up_preparations p on p.grant_id=g.grant_id
+        join private.v2_authority_principals a
+          on (a.instance_id,a.epoch,a.principal_id)=(g.instance_id,g.epoch,g.principal_id)
+        where g.review_id=${literal(bookingReviewId)} and g.state='active';`);
+      check(beforeRetry.length > 0);
+      browserOriginalApproval = JSON.parse(beforeRetry);
+      stage = 'same mounted browser retries without another grant or event';
+      await attempt.retryApproval();
+      const afterRetry = sql(`select jsonb_build_object('preparationId',p.preparation_id,
+        'expiresAt',private.v2_mandate_instant(p.expires_at),'sequence',a.event_sequence)::text
+        from private.v2_step_up_grants g join private.v2_step_up_preparations p on p.grant_id=g.grant_id
+        join private.v2_authority_principals a
+          on (a.instance_id,a.epoch,a.principal_id)=(g.instance_id,g.epoch,g.principal_id)
+        where g.review_id=${literal(bookingReviewId)} and g.state='active';`);
+      check(afterRetry === beforeRetry && sql(`select count(*) from private.v2_step_up_grants
+        where review_id=${literal(bookingReviewId)};`) === '1');
+      check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)};`) === '0');
+      await attempt.finish();
+      const issuerReplay = await approveStepUpReview({ context: await reauthenticate(a), reviewId: bookingReviewId,
+        input: { expectedRevision: bookingStepUp.exact.revision, summaryDigest: bookingStepUp.exact.summaryDigest },
+        binding, rpc });
+      check(issuerReplay.preparationId === browserOriginalApproval.preparationId &&
+        issuerReplay.expiresAt === browserOriginalApproval.expiresAt);
+      browserPassed += 1;
+    }
+    if (!browserProof) {
+      // Exercise the same actor path during the native-only proof. The result
+      // of human approval never supplies an ID to the actor's commit input.
+      await approveStepUpReview({ context: await reauthenticate(a), reviewId: bookingReviewId,
+        input: { expectedRevision: bookingStepUp.exact.revision, summaryDigest: bookingStepUp.exact.summaryDigest },
+        binding, rpc });
+    }
+    stage = 'original actor retrieves the approved preparation through its own HTTP request';
+    const { data: approvedStatus } = await actorClient.getStepUp(bookingReviewId);
+    check(approvedStatus.state === 'approved' && approvedStatus.reviewId === bookingReviewId &&
+      Object.keys(approvedStatus).sort().join(',') === 'expiresAt,preparationId,reviewId,state');
+    if (browserOriginalApproval) {
+      check(approvedStatus.preparationId === browserOriginalApproval.preparationId &&
+        approvedStatus.expiresAt === browserOriginalApproval.expiresAt);
+    }
+    const { data: secondRead } = await actorClient.getStepUp(bookingReviewId);
+    const { data: mcpApproved } = await callActorMcp(
+      'project_s_get_delegated_step_up_v2', { reviewId: bookingReviewId }, v2DelegatedStepUpResponseSchema);
+    check(JSON.stringify(secondRead) === JSON.stringify(approvedStatus) &&
+      JSON.stringify(mcpApproved) === JSON.stringify(approvedStatus));
+
+    stage = 'original actor commits over HTTP and loses the response after the write';
+    const bookingInput = { preparationId: approvedStatus.preparationId, idempotencyKey: randomUUID() };
+    dropBookingResponse = true;
+    let lostResponse;
+    try { await actorClient.createBooking(bookingInput); }
+    catch (error) { lostResponse = error; }
+    check(lostResponse instanceof ProjectSTransportError && droppedBookingResponses === 1 && !dropBookingResponse);
+    const committedReceiptId = sql(`select receipt_id from private.v2_booking_receipts
+      where instance_id=${literal(binding.instanceId)} and epoch=1
+      and preparation_id=${literal(bookingInput.preparationId)};`);
+    check(uuid(committedReceiptId));
+
+    stage = 'exact retry through local actor MCP recovers the original SDK booking';
+    const { data: mcpRetry } = await callActorMcp(
+      'project_s_create_delegated_booking_v2', bookingInput, v2CreateBookingResponseSchema);
+    const { data: receipt } = await actorClient.createBooking(bookingInput);
+    check(JSON.stringify(mcpRetry) === JSON.stringify(receipt));
+    check(receipt.receiptId === committedReceiptId && receipt.booking.startAt === slots[2].startAt &&
       receipt.booking.endAt === slots[2].endAt && receipt.booking.guestTimeZone === 'America/Halifax');
-    const bookingRetry = await commitDelegatedBooking({ context: await reauthenticateActor(registered),
-      input: bookingInput, binding, rpc });
-    const readReceipt = await readDelegatedBookingReceipt({ context: await reauthenticateActor(registered),
-      receiptId: receipt.receiptId, binding, rpc });
-    check(JSON.stringify(receipt) === JSON.stringify(bookingRetry) &&
-      JSON.stringify(receipt) === JSON.stringify(readReceipt));
+    const { data: readReceipt } = await actorClient.getReceipt(receipt.receiptId);
+    const { data: mcpReceipt } = await callActorMcp(
+      'project_s_get_delegated_receipt_v2', { receiptId: receipt.receiptId }, v2CreateBookingResponseSchema);
+    check(JSON.stringify(receipt) === JSON.stringify(readReceipt) &&
+      JSON.stringify(receipt) === JSON.stringify(mcpReceipt));
+    const foreignReceipt = await actorReceiptProblem(receipt.receiptId, foreignActorAuthorization);
+    const missingReceipt = await actorReceiptProblem(randomUUID(), foreignActorAuthorization);
+    check(JSON.stringify(foreignReceipt) === JSON.stringify(missingReceipt));
+    await actorReceiptProblem(receipt.receiptId, a.authorization, 401);
+    await actorHttpProblem('bookings', foreignActorAuthorization, bookingInput, 403, 'FORBIDDEN');
+    await actorHttpProblem('bookings', a.authorization, bookingInput, 401, 'AUTHENTICATION_REQUIRED');
+
+    stage = 'approved competing request receives a structured slot-unavailable refusal';
+    const { data: competingStatus } = await actorClient.getStepUp(deletionStepUp.exact.reviewId);
+    check(competingStatus.state === 'approved' && competingStatus.reviewId === deletionStepUp.exact.reviewId &&
+      competingStatus.preparationId === deletionApproved.preparationId);
+    await actorSdkProblem(() => actorClient.createBooking({ ...bookingInput, preparationId: competingStatus.preparationId }),
+      409, 'IDEMPOTENCY_KEY_REUSED');
+    const competingInput = { preparationId: competingStatus.preparationId, idempotencyKey: randomUUID() };
+    const unavailable = await actorSdkProblem(() => actorClient.createBooking(competingInput), 409, 'SLOT_UNAVAILABLE');
+    const unavailableRetry = await actorSdkProblem(() => actorClient.createBooking(competingInput), 409, 'SLOT_UNAVAILABLE');
+    const { error: mcpUnavailable } = await callActorMcp(
+      'project_s_create_delegated_booking_v2', competingInput, v2ProblemEnvelopeSchema, true);
+    check(JSON.stringify(unavailable) === JSON.stringify(unavailableRetry) &&
+      JSON.stringify(unavailable) === JSON.stringify(withoutRequestId(mcpUnavailable)));
+    check(sql(`select count(*) from private.v2_booking_receipts where instance_id=${literal(binding.instanceId)}
+      and epoch=1 and preparation_id=${literal(competingInput.preparationId)};`) === '0');
     check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)}
       and meeting_type_id=${literal(meeting.data.id)} and start_time=${literal(slots[2].startAt)}::timestamptz
       and status='confirmed';`) === '1');
+    stage = 'consumed continuation is opaque while its separate exact receipt still reconciles';
+    const missingReviewId = randomUUID();
+    const consumedStatus = await actorSdkProblem(() => actorClient.getStepUp(bookingReviewId), 403, 'FORBIDDEN');
+    const missingStatus = await actorSdkProblem(() => actorClient.getStepUp(missingReviewId), 403, 'FORBIDDEN');
+    check(JSON.stringify(consumedStatus) === JSON.stringify(missingStatus) &&
+      !JSON.stringify(consumedStatus).includes(bookingReviewId) && !JSON.stringify(missingStatus).includes(missingReviewId));
     record();
 
     stage = 'own deletion and exact retry remove PII without a second event';
@@ -722,8 +1201,8 @@ async function main() {
 
     stage = 'profile deletion preserves closed preparation and step-up privacy';
     for (const [table, idColumn, id, state, timeColumn, sequenceColumn] of [
-      ['v2_delegated_preparations', 'preparation_id', prepared.data.preparationId, 'invalidated', 'invalidated_at', 'invalidated_sequence'],
-      ['v2_step_up_requests', 'review_id', stepped.stepUp.reviewId, 'revoked', 'revoked_at', 'revoked_sequence'],
+      ['v2_delegated_preparations', 'preparation_id', prepared.preparationId, 'invalidated', 'invalidated_at', 'invalidated_sequence'],
+      ['v2_step_up_requests', 'review_id', reviewId, 'revoked', 'revoked_at', 'revoked_sequence'],
     ]) {
       // Table/column identifiers come only from this fixed allowlist, never a response.
       check(sql(`select count(*) from private.${table} r join private.v2_booker_profiles p
@@ -784,7 +1263,23 @@ async function main() {
     await refusal(() => authenticatePrincipal({ authorization: b.authorization,
       requestId: 'profile-proof-deleted-auth', transport: 'http', binding, auth: b.browser.auth }),
     'AUTHENTICATION_REQUIRED', 401);
+    stage = 'HTTP re-verifies the deleted account instead of accepting its old bearer';
+    const beforeDeletedAuth = httpAuthCalls;
+    const beforeDeletedRpc = httpRpcCalls;
+    await httpRefusal(() => otherClient.getReview(reviewId), 'authentication');
+    await httpRefusal(() => otherClient.approve(reviewId, stepUpApproval), 'authentication');
+    check(httpAuthCalls === beforeDeletedAuth + 2 && httpRpcCalls === beforeDeletedRpc);
+    httpRecord();
     record();
+
+    if (browserProof) {
+      // Actual global sign-out ends the principal's account session. Run it
+      // only after every original fresh-Auth/direct-RPC check, rather than
+      // silently issuing a replacement token or weakening those assertions.
+      stage = 'real browser sign-out clears its retained private review';
+      await browserProof.verifySignOut();
+      browserSignedOut = true;
+    }
 
     stage = 'minimal sequenced audit contains no profile fields';
     check(sql(`select count(*) from private.v2_authority_events e where instance_id=${literal(binding.instanceId)}
@@ -793,8 +1288,8 @@ async function main() {
       (select action,count(*) as n from private.v2_authority_events
         where instance_id=${literal(binding.instanceId)} and epoch=1 group by action) as counts;`));
     const expectedAuditCounts = { actor_registered: 2, actor_revoked: 1, profile_reviewed: 2, profile_deleted: 1,
-      mandate_reviewed: 7, mandate_approved: 6, mandate_revoked: 2, preparation_created: 1,
-      step_up_requested: 5, step_up_approved: 4, step_up_revoked: 2, booking_committed: 1 };
+      mandate_reviewed: 8, mandate_approved: 7, mandate_revoked: 2, preparation_created: 1,
+      step_up_requested: 6, step_up_approved: 5, step_up_revoked: 2, booking_committed: 1 };
     check(Object.keys(auditCounts).sort().join(',') === Object.keys(expectedAuditCounts).sort().join(','));
     for (const action of Object.keys(expectedAuditCounts)) check(auditCounts[action] === expectedAuditCounts[action]);
     check(sql(`select count(*) from (select sequence,
@@ -805,9 +1300,32 @@ async function main() {
   } catch {
     failed = true;
   } finally {
-    const previousStage = stage;
+    let previousStage = stage;
+    let httpQuiescent = true;
+    stage = 'local actor MCP shutdown before listener or fixture cleanup';
+    try { await actorMcp?.close(); } catch {
+      httpQuiescent = false;
+      if (!failed) previousStage = stage;
+      failed = true;
+    }
+    stage = 'real browser shutdown before listener or fixture cleanup';
+    try { await browserProof?.close(); } catch {
+      httpQuiescent = false;
+      if (!failed) previousStage = stage;
+      failed = true;
+    }
+    stage = 'test-only loopback listener shutdown';
+    try { await httpProof?.close(); } catch {
+      httpQuiescent = false;
+      if (!failed) previousStage = stage;
+      failed = true;
+    }
     stage = 'owned synthetic fixture cleanup';
     try {
+      // A failed drain cannot prove that SQL-backed handlers stopped. Do not
+      // race fixture deletion against one; fail and leave the guarded owned
+      // instance for disposable-stack teardown rather than resetting any data.
+      check(httpQuiescent);
       if (configured) {
         const ids = users.map(literal).join(',');
         const ownerClause = ids ? `principal_id in (${ids})` : 'false';
@@ -831,14 +1349,27 @@ async function main() {
           commit;`);
         check(sql(`select count(*) from private.v2_authority_instance where instance_id=${literal(binding.instanceId)};`) === '0');
       }
-      for (const browser of clients) browser.auth.stopAutoRefresh();
       if (failed) stage = previousStage;
     } catch {
       failed = true;
+      if (!httpQuiescent) stage = previousStage;
+    } finally {
+      for (const browser of clients) browser.auth.stopAutoRefresh();
+      await browserAssets?.close();
     }
   }
   check(!failed);
-  console.log(`Reviewed profiles, mandate controls, delegated preparations and exact step-up commit: ${passed} live Auth/RPC checks passed; synthetic fixtures removed; routes remain disabled.`);
+  if (browserRequested) check(browserPassed === 3 && browserSignedOut);
+  console.log(`Reviewed profiles, mandate controls, delegated preparations and exact step-up commit: ${passed} live Auth/RPC checks passed; synthetic fixtures removed; application routes remain disabled.`);
+  console.log(`Step-up client to loopback HTTP, real Auth and SQL: ${httpPassed} integration checks passed; listener closed; no application route enabled.`);
+  if (browserRequested) {
+    console.log(`Step-up browser, normal sign-in, HTTP, Auth and SQL: ${browserPassed} journey groups passed; owned fixtures removed; no application route enabled.`);
+  }
+  console.log('Actor preparation HTTP: exact retry returned the original no-hold preparation and the original step-up reference. No slot reserved, budget spent or grant created. Account and foreign requests refused.');
+  console.log('Actor step-up continuation: the original actor requested the approval link, read pending and approved over HTTP, committed once and recovered the same receipt; account, foreign and consumed reads refused.');
+  console.log('Actor booking and receipt HTTP: exact retry after a dropped commit response recovered one booking and its receipt; competing approval returned SLOT_UNAVAILABLE.');
+  console.log('Actor SDK: prepared within scope, received an approval link for an exception, and used the original actor credential to resume, commit and recover the same receipt.');
+  console.log('Local actor MCP: discovered four delegated tools, returned the exact approval link, and recovered the same booking receipt after the SDK response was lost.');
 }
 
 try { await main(); }

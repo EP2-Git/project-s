@@ -30,16 +30,13 @@ const waitFor = (milliseconds) =>
     timeout.unref();
   });
 
-export const startProjectSMcpClient = ({
-  apiBaseUrl,
+const startMcpProcess = ({
+  entryPoint,
   clientInfo = defaultClientInfo,
   cwd = process.cwd(),
-  environment = process.env,
+  environment,
   timeoutMs = 20_000,
-} = {}) => {
-  if (typeof apiBaseUrl !== 'string' || apiBaseUrl.trim() === '') {
-    throw new TypeError('apiBaseUrl is required to start the Project S MCP client.');
-  }
+}) => {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
     throw new TypeError('timeoutMs must be a positive integer.');
   }
@@ -53,12 +50,9 @@ export const startProjectSMcpClient = ({
     throw new TypeError('clientInfo must contain a name and version.');
   }
 
-  const child = spawn(process.execPath, ['packages/mcp-server/src/bin.mjs'], {
+  const child = spawn(process.execPath, [entryPoint], {
     cwd,
-    env: {
-      ...environment,
-      PROJECT_S_API_BASE_URL: apiBaseUrl,
-    },
+    env: environment,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -200,6 +194,38 @@ export const startProjectSMcpClient = ({
     callTool: (name, args) =>
       completeRequest('tools/call', { name, arguments: args }),
     close,
+  });
+};
+
+export const startProjectSMcpClient = ({
+  apiBaseUrl,
+  environment = process.env,
+  ...options
+} = {}) => {
+  if (typeof apiBaseUrl !== 'string' || apiBaseUrl.trim() === '') {
+    throw new TypeError('apiBaseUrl is required to start the Project S MCP client.');
+  }
+  return startMcpProcess({
+    ...options, entryPoint: 'packages/mcp-server/src/bin.mjs',
+    environment: { ...environment, PROJECT_S_API_BASE_URL: apiBaseUrl },
+  });
+};
+
+export const startProjectSActorMcpClient = ({ actorOrigin, credential, cwd, timeoutMs }) => {
+  if (typeof actorOrigin !== 'string' || actorOrigin.trim() === '' ||
+      typeof credential !== 'string' || credential.trim() === '') {
+    throw new TypeError('An actor origin and credential are required to start Project S actor MCP.');
+  }
+  return startMcpProcess({
+    cwd,
+    timeoutMs,
+    entryPoint: 'packages/mcp-server/src/actor-bin.mjs',
+    environment: {
+      ...(process.platform === 'win32' && process.env.SystemRoot
+        ? { SystemRoot: process.env.SystemRoot } : {}),
+      PROJECT_S_ACTOR_ORIGIN: actorOrigin,
+      PROJECT_S_ACTOR_CREDENTIAL: credential,
+    },
   });
 };
 
