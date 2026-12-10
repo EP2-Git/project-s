@@ -44,6 +44,15 @@ const bookingRefusals = {
   RECEIPT_UNAVAILABLE: { status: 410, detail: 'The booking receipt is no longer available.' },
   RATE_LIMITED: { status: 429, detail: 'The authority request limit has been reached.' },
 } as const satisfies Partial<Record<V2ProblemCode, { status: number; detail: string }>>;
+const credentialRefusals = {
+  AUTHENTICATION_REQUIRED: refusals.AUTHENTICATION_REQUIRED,
+  FORBIDDEN: refusals.FORBIDDEN,
+  VALIDATION_ERROR: { status: 400, detail: 'The credential request is invalid.' },
+  NOT_FOUND: { status: 404, detail: 'No credential endpoint matches this request.' },
+  VERSION_CONFLICT: refusals.VERSION_CONFLICT,
+  AUTHORITY_BUSY: refusals.AUTHORITY_BUSY,
+  INTERNAL_ERROR: refusals.INTERNAL_ERROR,
+} as const satisfies Partial<Record<V2ProblemCode, { status: number; detail: string }>>;
 export const refuseStepUpHttp: (code: RefusalCode) => never = (code) => {
   const refusal = refusals[code];
   throw new ActorCredentialError(code, refusal.status, refusal.detail);
@@ -103,6 +112,9 @@ export const stepUpHttpProblem = (error: unknown, requestId: string): Response =
 
 export const delegatedBookingHttpProblem = (error: unknown, requestId: string): Response =>
   authorityHttpProblem(error, requestId, bookingRefusals, 'Project S delegated booking request failed');
+
+export const actorCredentialHttpProblem = (error: unknown, requestId: string): Response =>
+  authorityHttpProblem(error, requestId, credentialRefusals, 'Project S credential request failed');
 
 export const delegatedBookingHttpStepUp = (stepUp: V2ProblemStepUp, requestId: string): Response =>
   authorityHttpProblemResponse(requestId, {

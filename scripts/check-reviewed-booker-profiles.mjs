@@ -82,7 +82,7 @@ async function main() {
   const server = client(values.SERVICE_ROLE_KEY);
   const rpc = (name, args) => server.rpc(name, args);
   const {
-    authenticatePrincipal, authenticateActor, createActorCredential, registerActorCredential, revokeActorCredential,
+    authenticatePrincipal, authenticateActor, createActorCredential, registerActorCredential,
   } = await import('../supabase/functions/_shared/actorCredentials.ts');
   const {
     createReviewedBookerProfile, deleteReviewedBookerProfile,
@@ -95,6 +95,7 @@ async function main() {
     await import('../supabase/functions/_shared/delegatedPreparations.ts');
   const { createStepUpReviewHandler } = await import('../supabase/functions/_shared/stepUpReviewHttp.ts');
   const { createStepUpActionHandler } = await import('../supabase/functions/_shared/stepUpActionHttp.ts');
+  const { createActorCredentialRevokeHandler } = await import('../supabase/functions/_shared/actorCredentialRevokeHttp.ts');
   const { createDelegatedStepUpHandler } = await import('../supabase/functions/_shared/delegatedStepUpHttp.ts');
   const { createDelegatedBookingPrepareHandler, createDelegatedBookingCommitHandler,
     createDelegatedBookingReceiptHandler } =
@@ -102,7 +103,7 @@ async function main() {
   const { createStepUpReviewClient, StepUpReviewClientError, STEP_UP_REVIEW_RESPONSE_MAX_BYTES } =
     await import('../src/services/stepUpReviewClient.ts');
   const { readBoundedText } = await import('@project-s/contracts');
-  const { PROJECT_S_V2_CONTRACT_MEDIA_TYPE, v2CreateBookingResponseSchema, v2DelegatedStepUpResponseSchema,
+  const { PROJECT_S_V2_CONTRACT_MEDIA_TYPE, v2ActorRevokedResponseSchema, v2CreateBookingResponseSchema, v2DelegatedStepUpResponseSchema,
     v2PrepareBookingResponseSchema, v2ProblemEnvelopeSchema } = await import('@project-s/contracts/v2');
   const { ProjectSTransportError } = await import('@project-s/sdk');
   const { createProjectSActorClient, ProjectSActorApiError } = await import('@project-s/sdk/actor');
@@ -288,6 +289,7 @@ async function main() {
     };
     const readHandler = createStepUpReviewHandler(httpOptions);
     const actionHandler = createStepUpActionHandler(httpOptions);
+    const actorRevokeHandler = createActorCredentialRevokeHandler(httpOptions);
     const actorStepUpHandler = createDelegatedStepUpHandler({ binding, rpc });
     const actorPrepareHandler = createDelegatedBookingPrepareHandler({ binding, rpc });
     const actorCommitHandler = createDelegatedBookingCommitHandler({ binding, rpc });
@@ -296,6 +298,7 @@ async function main() {
       handler: (request) => {
         if (!configured) return new Response('Synthetic proof is not configured.', { status: 503 });
         const path = new URL(request.url).pathname;
+        if (path.startsWith('/api/v2/authority/actors/')) return actorRevokeHandler(request);
         if (path.startsWith('/api/v2/delegated/step-ups/')) return actorStepUpHandler(request);
         if (path === '/api/v2/delegated/bookings/prepare') return actorPrepareHandler(request);
         if (path === '/api/v2/delegated/bookings') return actorCommitHandler(request);
@@ -1241,16 +1244,45 @@ async function main() {
       'VERSION_CONFLICT', 409);
     record();
 
-    stage = 'credential revocation denies both fresh verification and a previously verified actor context';
+    stage = 'owner revokes an exact actor credential over HTTP and safely retries';
+    const revokeOverHttp = async (actorId, authorization, status, expectedRevision = 1) => {
+      const signal = AbortSignal.timeout(10_000);
+      const response = await fetch(`${httpProof.origin}/api/v2/authority/actors/${actorId}/revoke`, {
+        method: 'POST', credentials: 'omit', redirect: 'error', signal,
+        headers: { authorization, origin: httpProof.origin, 'content-type': PROJECT_S_V2_CONTRACT_MEDIA_TYPE },
+        body: JSON.stringify({ expectedRevision }),
+      });
+      check(response.status === status);
+      const wire = await readActorResponse(response, authorization.slice('Bearer '.length), signal);
+      check(!wire.includes(registered.credential) && !wire.includes(registered.credentialId));
+      if (response.ok) return v2ActorRevokedResponseSchema.parse(JSON.parse(wire)).data;
+      check(!wire.includes(actorId));
+      return withoutRequestId(v2ProblemEnvelopeSchema.parse(JSON.parse(wire)).error);
+    };
+    const wrongOwner = await revokeOverHttp(registered.actorId, b.authorization, 403);
+    const absentActor = await revokeOverHttp(randomUUID(), b.authorization, 403);
+    check(wrongOwner.code === 'FORBIDDEN' && JSON.stringify(wrongOwner) === JSON.stringify(absentActor));
+    const agentDenied = await revokeOverHttp(registered.actorId, `Bearer ${registered.credential}`, 401);
+    check(agentDenied.code === 'AUTHENTICATION_REQUIRED');
+    const staleRevoke = await revokeOverHttp(registered.actorId, a.authorization, 409, 2);
+    check(staleRevoke.code === 'VERSION_CONFLICT');
     const cachedActorContext = await reauthenticateActor(registered);
-    const actorRevoked = await revokeActorCredential({ context: await reauthenticate(a), actorId: registered.actorId,
-      expectedRevision: 1, binding, rpc });
-    check(actorRevoked.state === 'revoked' && actorRevoked.revision === 2);
+    const beforeRevokeAuth = httpAuthCalls;
+    const beforeRevokeRpc = httpRpcCalls;
+    const actorRevoked = await revokeOverHttp(registered.actorId, a.authorization, 200);
+    const actorRevokedAgain = await revokeOverHttp(registered.actorId, a.authorization, 200);
+    check(actorRevoked.actorId === registered.actorId && actorRevoked.state === 'revoked' && actorRevoked.revision === 2 &&
+      JSON.stringify(actorRevoked) === JSON.stringify(actorRevokedAgain));
+    check(httpAuthCalls === beforeRevokeAuth + 2 && httpRpcCalls === beforeRevokeRpc + 2);
+
+    stage = 'HTTP credential revocation denies both fresh verification and a previously verified actor context';
     await refusal(() => reauthenticateActor(registered), 'AUTHENTICATION_REQUIRED', 401);
+    await actorSdkProblem(() => actorClient.getReceipt(receipt.receiptId), 401, 'AUTHENTICATION_REQUIRED');
     await refusal(() => prepareDelegatedBooking({ context: cachedActorContext, input: preparationInput, binding, rpc }),
       'AUTHENTICATION_REQUIRED', 401);
     await refusal(() => readDelegatedBookingReceipt({ context: cachedActorContext, receiptId: receipt.receiptId,
       binding, rpc }), 'AUTHENTICATION_REQUIRED', 401);
+    httpRecord();
     record();
 
     stage = 'live account deletion invalidates an already verified context';

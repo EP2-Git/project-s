@@ -1,10 +1,8 @@
-import { ProjectSApplicationError } from '@project-s/application';
 import {
   v2StepUpApprovedResponseSchema, v2StepUpRevokedResponseSchema, v2UuidNode,
 } from './.generated/contracts/dist/v2/index.js';
-import { ActorCredentialError, authenticatePrincipal } from './actorCredentials.ts';
 import { approveStepUpReview, revokeStepUpReview } from './mandateControls.ts';
-import { parseRequestBody } from './requestBody.ts';
+import { readPrincipalActionRequest } from './principalActionHttp.ts';
 import {
   refuseStepUpHttp, stepUpHttpJson, stepUpHttpProblem, type StepUpHttpOptions,
 } from './stepUpHttpResponses.ts';
@@ -23,34 +21,7 @@ export const createStepUpActionHandler = ({ binding, auth, rpc, now }: StepUpHtt
       const review = v2UuidNode.zod.safeParse(path[1]);
       if (!review.success) refuseStepUpHttp('VALIDATION_ERROR');
 
-      // Non-browser principal clients may omit Origin. A browser must match
-      // the configured app origin; no cookie fallback or CORS grant exists.
-      const origin = request.headers.get('origin');
-      if (origin !== null && origin !== binding.audience) refuseStepUpHttp('FORBIDDEN');
-      const mediaType = (request.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
-      if (!['application/json', 'application/vnd.project-s.v2+json'].includes(mediaType)) {
-        refuseStepUpHttp('VALIDATION_ERROR');
-      }
-
-      // Verify before reading the bounded body. Neither a prior review read
-      // nor a caller-supplied identity/confirmation flag authorizes an action.
-      const context = await authenticatePrincipal({
-        authorization: request.headers.get('authorization'),
-        requestId, transport: 'http', binding, auth, now,
-      });
-      let input: unknown;
-      try {
-        input = await parseRequestBody(request);
-      } catch (error) {
-        // Preserve only the parser's known validation statuses. Its message,
-        // cause and raw JSON never become a public diagnostic.
-        if (error instanceof ProjectSApplicationError && error.code === 'VALIDATION_ERROR' &&
-            (error.status === 400 || error.status === 413)) {
-          throw new ActorCredentialError('VALIDATION_ERROR', error.status,
-            error.status === 413 ? 'The request body is too large.' : 'The review request is invalid.');
-        }
-        throw error;
-      }
+      const { context, input } = await readPrincipalActionRequest(request, requestId, { binding, auth, now });
 
       // Action adapters validate the exact input and SQL revalidates live
       // ownership/state. Do not preflight through the pending-only GET: that

@@ -68,6 +68,22 @@ was restarted. Future admission/transaction integration must establish the full
 bounded deadline and retry behavior before enabling a route. This unit does not
 claim a complete mixed v1/v2 scheduling lock proof.
 
+## Owner revocation over disposable HTTP
+
+The unwired `createActorCredentialRevokeHandler` handles the reviewed
+`POST /api/v2/authority/actors/{actorId}/revoke` operation. The host supplies the
+trusted authority binding. The handler verifies the signed-in account before
+reading bounded JSON with `expectedRevision` as its only input field. The
+existing RPC checks ownership and revision and records revocation atomically.
+The response is a redacted acknowledgement with `Cache-Control: no-store`.
+An exact retry returns the existing acknowledgement and keeps one audit event.
+
+The [guarded proof](live-step-up-http-proof.md) constructs this handler on its
+disposable listener. It compares the wrong-owner and unknown-actor refusals,
+rejects an agent credential and a stale revision, and verifies that revocation
+denies both fresh authentication and a previously verified actor context.
+The regular app remains gated on its separate enablement review.
+
 ## Verification and remaining gates
 
 The same 18 bounded credential/Auth/metadata/error vectors run in Node and Deno.
