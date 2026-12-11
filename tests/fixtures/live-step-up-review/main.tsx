@@ -1,15 +1,54 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Toaster } from '@/components/ui/sonner';
-import { v2UuidSchema } from '@project-s/contracts/v2';
+import { readBoundedText } from '@project-s/contracts';
+import { v2ActorRevokeInputSchema, v2UuidSchema } from '@project-s/contracts/v2';
 import { Button } from '@/components/ui/button';
+import ActorCredentialRevoke from '@/features/actor-credential-revoke/ActorCredentialRevoke';
 import StepUpReview from '@/features/step-up-review/StepUpReview';
 import { useAuth } from '@/hooks/useAuth';
 import { authRoute } from '@/lib/auth';
 import Login from '@/pages/Login';
+import { createActorCredentialRevokeClient } from '@/services/actorCredentialRevokeClient';
 import { createStepUpReviewClient } from '@/services/stepUpReviewClient';
 import '@/index.css';
+import { ownerAgentAccessReference, ownerAgentTargetPath } from './revoke-target.mjs';
+
+type AgentTarget = { actorId: string; expectedRevision: number };
+
+function OwnedRevocation({ token, principalId }: { token: string; principalId: string }) {
+  const [target, setTarget] = useState<AgentTarget | 'unavailable' | null>(null);
+  const client = useMemo(() => createActorCredentialRevokeClient({
+    baseUrl: window.location.origin, accessToken: token,
+  }), [token]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+    const load = async () => {
+      const response = await fetch(ownerAgentTargetPath, {
+        signal, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+        headers: { authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error('Agent unavailable.');
+      const text = await readBoundedText(response.body, 256, {
+        signal, declaredLength: response.headers.get('content-length'),
+      });
+      const { actorId, ...revision } = JSON.parse(text);
+      const id = v2UuidSchema.parse(actorId);
+      const input = v2ActorRevokeInputSchema.parse(revision);
+      if (!controller.signal.aborted) setTarget({ actorId: id, ...input });
+    };
+    void load().catch(() => {
+      if (!controller.signal.aborted) setTarget('unavailable');
+    });
+    return () => controller.abort();
+  }, [token]);
+
+  if (target === null) return <p role="status" className="mx-auto max-w-2xl p-6">Checking agent access…</p>;
+  if (target === 'unavailable') return <h1 className="mx-auto max-w-2xl p-6 text-xl">Agent access unavailable</h1>;
+  return <ActorCredentialRevoke target={target} sessionKey={principalId} client={client} />;
+}
 
 // This entry is built and served only by the guarded disposable browser proof.
 // Ordinary App routes and the production build never import it.
@@ -30,6 +69,7 @@ export function LiveReview() {
   const reference = v2UuidSchema.safeParse(match?.[1]);
   const reviewId = !location.search && reference.success ? reference.data : '';
   const destination = location.pathname + location.search + location.hash;
+  const revokeJourney = reviewId === ownerAgentAccessReference;
   const signOut = async () => {
     if (signingOut) return;
     setSigningOut(true);
@@ -43,7 +83,16 @@ export function LiveReview() {
           <Button type="button" variant="outline" className="min-h-11" onClick={() => void signOut()}>Sign out</Button>
         </div>
       )}
-      {loading ? <p role="status" className="mx-auto max-w-2xl p-6">Checking your sign-in…</p> : (
+      {loading ? <p role="status" className="mx-auto max-w-2xl p-6">Checking your sign-in…</p> : revokeJourney ? (
+        !signingOut && token && principalId && nonAnonymous ? (
+          <OwnedRevocation key={principalId} token={token} principalId={principalId} />
+        ) : (
+          <section className="mx-auto max-w-2xl space-y-4 p-6">
+            <h1 className="text-xl font-semibold">Sign in to manage agent access</h1>
+            <Button type="button" className="min-h-11" onClick={() => navigate(authRoute('/login', destination))}>Sign in</Button>
+          </section>
+        )
+      ) : (
         <StepUpReview
           reviewId={reviewId}
           sessionKey={!signingOut && client && principalId ? principalId : null}

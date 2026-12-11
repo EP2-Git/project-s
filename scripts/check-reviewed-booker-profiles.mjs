@@ -6,6 +6,7 @@ import { collectDoctor, parseEnv } from './lib/local-setup.mjs';
 import { provePostgrestStatementTimeout } from './lib/postgrest-statement-timeout-proof.mjs';
 import { PROJECT_S_MCP_PROTOCOL_VERSION, startProjectSActorMcpClient } from './lib/project-s-mcp-client.mjs';
 import { startStepUpHttpProof } from './lib/step-up-http-proof.mjs';
+import { ownerAgentTargetPath } from '../tests/fixtures/live-step-up-review/revoke-target.mjs';
 
 // This proof owns only disposable, synthetic fixtures. It never enables an app route,
 // resets a stack, accepts a remote endpoint or prints credentials/PII/SQL errors.
@@ -126,6 +127,9 @@ async function main() {
   let droppedResponses = 0;
   let dropBookingResponse = false;
   let droppedBookingResponses = 0;
+  let ownerAgentTarget;
+  let dropActorRevokeFor;
+  let droppedActorRevokeResponses = 0;
   let httpAuthCalls = 0;
   let httpRpcCalls = 0;
   let httpPassed = 0;
@@ -294,10 +298,25 @@ async function main() {
     const actorPrepareHandler = createDelegatedBookingPrepareHandler({ binding, rpc });
     const actorCommitHandler = createDelegatedBookingCommitHandler({ binding, rpc });
     const actorReceiptHandler = createDelegatedBookingReceiptHandler({ binding, rpc });
+    const readOwnerAgentTarget = async (request) => {
+      const headers = { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
+      const denied = () => new Response(null, { status: 403, headers });
+      const target = ownerAgentTarget;
+      const origin = request.headers.get('origin');
+      if (!target || request.method !== 'GET' || request.url.includes('?') ||
+          (origin !== null && origin !== binding.audience)) return denied();
+      try {
+        const owner = await authenticatePrincipal({ authorization: request.headers.get('authorization'),
+          requestId: randomUUID(), transport: 'http', binding, auth: server.auth });
+        if (owner.principalId !== target.principalId || ownerAgentTarget !== target) return denied();
+        return Response.json({ actorId: target.actorId, expectedRevision: target.expectedRevision }, { headers });
+      } catch { return denied(); }
+    };
     httpProof = await startStepUpHttpProof({
       handler: (request) => {
         if (!configured) return new Response('Synthetic proof is not configured.', { status: 503 });
         const path = new URL(request.url).pathname;
+        if (path === ownerAgentTargetPath) return readOwnerAgentTarget(request);
         if (path.startsWith('/api/v2/authority/actors/')) return actorRevokeHandler(request);
         if (path.startsWith('/api/v2/delegated/step-ups/')) return actorStepUpHandler(request);
         if (path === '/api/v2/delegated/bookings/prepare') return actorPrepareHandler(request);
@@ -308,6 +327,12 @@ async function main() {
       },
       dropResponse: (request, response) => {
         const path = new URL(request.url).pathname;
+        if (dropActorRevokeFor && request.method === 'POST' && response.status === 200 &&
+            path === `/api/v2/authority/actors/${dropActorRevokeFor}/revoke`) {
+          dropActorRevokeFor = undefined;
+          droppedActorRevokeResponses += 1;
+          return true;
+        }
         if (dropBookingResponse && request.method === 'POST' && response.status === 201 && path === '/api/v2/delegated/bookings') {
           dropBookingResponse = false;
           droppedBookingResponses += 1;
@@ -1269,10 +1294,23 @@ async function main() {
     const cachedActorContext = await reauthenticateActor(registered);
     const beforeRevokeAuth = httpAuthCalls;
     const beforeRevokeRpc = httpRpcCalls;
-    const actorRevoked = await revokeOverHttp(registered.actorId, a.authorization, 200);
-    const actorRevokedAgain = await revokeOverHttp(registered.actorId, a.authorization, 200);
-    check(actorRevoked.actorId === registered.actorId && actorRevoked.state === 'revoked' && actorRevoked.revision === 2 &&
-      JSON.stringify(actorRevoked) === JSON.stringify(actorRevokedAgain));
+    if (browserProof) {
+      ownerAgentTarget = { principalId: a.context.principalId, actorId: registered.actorId, expectedRevision: registered.revision };
+      dropActorRevokeFor = registered.actorId;
+      try {
+        await browserProof.revokeActor({ actorId: registered.actorId, expectedRevision: registered.revision });
+        check(dropActorRevokeFor === undefined && droppedActorRevokeResponses === 1);
+      } finally { ownerAgentTarget = undefined; }
+      check(sql(`select count(*) from private.v2_actor_credentials where instance_id=${literal(binding.instanceId)}
+        and epoch=1 and principal_id=${literal(a.context.principalId)} and actor_id=${literal(registered.actorId)}
+        and revision=2 and state='revoked' and revoked_sequence is not null;`) === '1');
+      browserPassed += 1;
+    } else {
+      const actorRevoked = await revokeOverHttp(registered.actorId, a.authorization, 200);
+      const actorRevokedAgain = await revokeOverHttp(registered.actorId, a.authorization, 200);
+      check(actorRevoked.actorId === registered.actorId && actorRevoked.state === 'revoked' && actorRevoked.revision === 2 &&
+        JSON.stringify(actorRevoked) === JSON.stringify(actorRevokedAgain));
+    }
     check(httpAuthCalls === beforeRevokeAuth + 2 && httpRpcCalls === beforeRevokeRpc + 2);
 
     stage = 'HTTP credential revocation denies both fresh verification and a previously verified actor context';
@@ -1391,7 +1429,7 @@ async function main() {
     }
   }
   check(!failed);
-  if (browserRequested) check(browserPassed === 3 && browserSignedOut);
+  if (browserRequested) check(browserPassed === 4 && browserSignedOut);
   console.log(`Reviewed profiles, mandate controls, delegated preparations and exact step-up commit: ${passed} live Auth/RPC checks passed; synthetic fixtures removed; application routes remain disabled.`);
   console.log(`Step-up client to loopback HTTP, real Auth and SQL: ${httpPassed} integration checks passed; listener closed; no application route enabled.`);
   if (browserRequested) {
