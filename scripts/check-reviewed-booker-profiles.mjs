@@ -1298,6 +1298,14 @@ async function main() {
       ownerAgentTarget = { principalId: a.context.principalId, actorId: registered.actorId, expectedRevision: registered.revision };
       dropActorRevokeFor = registered.actorId;
       try {
+        // Chromium's DevTools does not always retain an empty denial body.
+        // Verify the redacted wire response directly on this same listener.
+        const targetDenied = await fetch(`${httpProof.origin}${ownerAgentTargetPath}`, {
+          credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10_000),
+          headers: { authorization: b.authorization },
+        });
+        check(targetDenied.status === 403 && targetDenied.headers.get('cache-control') === 'no-store' &&
+          await targetDenied.text() === '');
         await browserProof.revokeActor({ actorId: registered.actorId, expectedRevision: registered.revision });
         check(dropActorRevokeFor === undefined && droppedActorRevokeResponses === 1);
       } finally { ownerAgentTarget = undefined; }

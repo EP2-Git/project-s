@@ -271,7 +271,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
           signIn(page, ownerAgentAccessReference, other, undefined, signInHeading),
         ]);
         report('foreign agent control refusal');
-        check(targetResponse.status() === 403 && await targetResponse.text() === '');
+        check(targetResponse.status() === 403);
         await expect(page.getByRole('heading', { name: 'Agent access unavailable', exact: true })).toBeVisible();
         await expect(page.getByRole('button', { name: revokeName, exact: true })).toHaveCount(0);
         verifyRequests(0);
