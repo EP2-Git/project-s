@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import AxeBuilder from '@axe-core/playwright';
 import { chromium, expect } from '@playwright/test';
+import { ownerAgentAccessReference, ownerAgentTargetPath } from '../../tests/fixtures/live-step-up-review/revoke-target.mjs';
 
 // Guarded disposable-browser proof only. Authentication uses the normal Login
 // UI; no route interception, storage injection, HAR, tracing or Auth-body logs.
@@ -21,7 +22,10 @@ const stages = new Set([
   'lost approval submit', 'lost approval uncertainty', 'same approval retry',
   'approval acknowledgement', 'approval reload recovery',
   'desktop decline login', 'desktop decline pending fields', 'desktop decline submit',
-  'decline acknowledgement', 'browser context shutdown', 'browser shutdown',
+  'decline acknowledgement', 'foreign agent control login', 'foreign agent control refusal',
+  'owner agent control login', 'owner agent revoke', 'owner agent revoke uncertainty',
+  'owner agent revoke retry', 'owner agent revoke acknowledgement',
+  'browser context shutdown', 'browser shutdown',
 ]);
 const check = (condition) => { if (!condition) throw new Error(failure); };
 const bounded = async (operation, milliseconds) => {
@@ -172,9 +176,10 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         page.getByText(owner.email, { exact: true }), page.getByText(other.email, { exact: true })],
     });
   };
-  const signIn = async (page, reviewId, account, reviewUrl = `${base}${reviewPath(reviewId)}`) => {
+  const signIn = async (page, reviewId, account, reviewUrl = `${base}${reviewPath(reviewId)}`,
+    signInHeading = 'Sign in to review this request') => {
     await page.goto(reviewUrl);
-    await expect(page.getByRole('heading', { name: 'Sign in to review this request', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: signInHeading, exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await expect(page).toHaveURL(`${base}${loginPath(reviewId)}`);
     await expect(page.getByRole('heading', { name: 'Welcome back', exact: true })).toBeVisible();
@@ -239,6 +244,73 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
   let signOutReview;
 
   return {
+    revokeActor: ({ actorId, expectedRevision }) => safe(async () => {
+      const signInHeading = 'Sign in to manage agent access';
+      const revokeName = 'Revoke this agent’s access';
+      const path = `/api/v2/authority/actors/${actorId}/revoke`;
+      const expected = { expectedRevision };
+      const watchRevokes = (page) => {
+        const requests = [];
+        let valid = true;
+        page.on('request', (request) => {
+          try {
+            const url = new URL(request.url());
+            if (url.origin === base && url.pathname.startsWith('/api/v2/authority/actors/')) {
+              requests.push({ method: request.method(), path: url.pathname, body: request.postDataJSON() });
+            }
+          } catch { valid = false; }
+        });
+        return (count) => check(valid && same(requests,
+          Array.from({ length: count }, () => ({ method: 'POST', path, body: expected }))));
+      };
+      await inContext(phone, async (page) => {
+        const verifyRequests = watchRevokes(page);
+        report('foreign agent control login');
+        const [targetResponse] = await Promise.all([
+          page.waitForResponse(`${base}${ownerAgentTargetPath}`),
+          signIn(page, ownerAgentAccessReference, other, undefined, signInHeading),
+        ]);
+        report('foreign agent control refusal');
+        check(targetResponse.status() === 403);
+        await expect(page.getByRole('heading', { name: 'Agent access unavailable', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: revokeName, exact: true })).toHaveCount(0);
+        verifyRequests(0);
+        await accessible(page);
+      });
+      await inContext(phone, async (page) => {
+        const verifyRequests = watchRevokes(page);
+        report('owner agent control login');
+        await signIn(page, ownerAgentAccessReference, owner, undefined, signInHeading);
+        await expect(page.getByRole('heading', { name: 'Manage agent access', exact: true })).toBeVisible();
+        const revoke = page.getByRole('button', { name: revokeName, exact: true });
+        await expect(revoke).toBeEnabled();
+        await expect(page.getByText(actorId, { exact: true })).toHaveCount(0);
+        verifyRequests(0);
+        await accessible(page);
+        await capture(page, 'agent-revoke-phone');
+        report('owner agent revoke');
+        await revoke.focus();
+        await expect(revoke).toBeFocused();
+        await page.keyboard.press('Enter');
+        report('owner agent revoke uncertainty');
+        await expect(page.getByRole('heading', { name: 'Revocation result unavailable', exact: true })).toBeVisible();
+        await expect(page.getByRole('heading', { name: 'Agent access revoked', exact: true })).toHaveCount(0);
+        verifyRequests(1);
+        await accessible(page);
+        report('owner agent revoke retry');
+        const retry = page.getByRole('button', { name: 'Retry revocation', exact: true });
+        await retry.focus();
+        await expect(retry).toBeFocused();
+        await page.keyboard.press('Space');
+        report('owner agent revoke acknowledgement');
+        await expect(page.getByRole('heading', { name: 'Agent access revoked', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: revokeName, exact: true })).toHaveCount(0);
+        await expect(page.getByText(actorId, { exact: true })).toHaveCount(0);
+        verifyRequests(2);
+        await accessible(page);
+        await capture(page, 'agent-revoked-phone');
+      });
+    }),
     inspectPending: (input) => safe(async () => {
       const { reviewId, exactReview } = validate(input);
       check(!signOutReview);

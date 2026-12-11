@@ -57,13 +57,15 @@ test('actual browser bundle serves only fixture routes and emitted allowlisted a
     }
     assert(scripts.includes('Synthetic local browser proof'));
     assert(scripts.includes('Review this meeting'));
+    assert(scripts.includes('Manage agent access'));
     assert(scripts.includes('Welcome back'));
     assert(scripts.includes(publicKey));
     assert(!scripts.includes(privateMarker));
     assert.equal(await assets.handle(new Request(`${origin}/authority/review`, { method: 'HEAD' })).text(), '');
     for (const path of ['/authority/review?principal=override', '/authority/review?', '/signup', '/', '/dashboard',
       '/.env', '/src/main.tsx', '/@fs/C:/private', '/tests/fixtures/live-step-up-review/index.html',
-      '/assets/unknown.js', '/assets/unknown.js.map', '/api/v2/authority/step-ups/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      '/assets/unknown.js', '/assets/unknown.js.map', '/__proof/owned-agent',
+      '/api/v2/authority/step-ups/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
       `${paths[0]}?anything=1`]) {
       assert.equal(assets.handle(new Request(`${origin}${path}`)), null, `Unexpected asset route: ${path}`);
     }

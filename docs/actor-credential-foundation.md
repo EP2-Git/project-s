@@ -84,6 +84,15 @@ rejects an agent credential and a stale revision, and verifies that revocation
 denies both fresh authentication and a previously verified actor context.
 The regular app remains gated on its separate enablement review.
 
+The same proof has a signed-in owner control for one credential selected by the
+disposable fixture. Only the verified owner can receive the selected actor
+reference and revision. The page explains the effect of revocation and awaits
+an explicit action. If the committed reply is lost, the owner can retry the
+same request and receive its verified acknowledgement. The browser proof uses
+normal sign-in, a phone-sized viewport, keyboard actions and Axe. A different
+account receives a generic unavailable state. The test checks one audit event
+and confirms that the revoked actor loses receipt access.
+
 ## Verification and remaining gates
 
 The same 18 bounded credential/Auth/metadata/error vectors run in Node and Deno.
