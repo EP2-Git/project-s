@@ -97,6 +97,8 @@ async function main() {
   const { createStepUpReviewHandler } = await import('../supabase/functions/_shared/stepUpReviewHttp.ts');
   const { createStepUpActionHandler } = await import('../supabase/functions/_shared/stepUpActionHttp.ts');
   const { createActorCredentialRevokeHandler } = await import('../supabase/functions/_shared/actorCredentialRevokeHttp.ts');
+  const { createReviewedBookerProfileDeleteHandler } =
+    await import('../supabase/functions/_shared/reviewedBookerProfileDeleteHttp.ts');
   const { createDelegatedStepUpHandler } = await import('../supabase/functions/_shared/delegatedStepUpHttp.ts');
   const { createDelegatedBookingPrepareHandler, createDelegatedBookingCommitHandler,
     createDelegatedBookingReceiptHandler } =
@@ -105,7 +107,8 @@ async function main() {
     await import('../src/services/stepUpReviewClient.ts');
   const { readBoundedText } = await import('@project-s/contracts');
   const { PROJECT_S_V2_CONTRACT_MEDIA_TYPE, v2ActorRevokedResponseSchema, v2CreateBookingResponseSchema, v2DelegatedStepUpResponseSchema,
-    v2PrepareBookingResponseSchema, v2ProblemEnvelopeSchema } = await import('@project-s/contracts/v2');
+    v2BookerProfileDeletedResponseSchema, v2PrepareBookingResponseSchema, v2ProblemEnvelopeSchema } =
+    await import('@project-s/contracts/v2');
   const { ProjectSTransportError } = await import('@project-s/sdk');
   const { createProjectSActorClient, ProjectSActorApiError } = await import('@project-s/sdk/actor');
   const binding = { instanceId: randomUUID(), epoch: 1, audience: origin.origin };
@@ -294,6 +297,7 @@ async function main() {
     const readHandler = createStepUpReviewHandler(httpOptions);
     const actionHandler = createStepUpActionHandler(httpOptions);
     const actorRevokeHandler = createActorCredentialRevokeHandler(httpOptions);
+    const profileDeleteHandler = createReviewedBookerProfileDeleteHandler(httpOptions);
     const actorStepUpHandler = createDelegatedStepUpHandler({ binding, rpc });
     const actorPrepareHandler = createDelegatedBookingPrepareHandler({ binding, rpc });
     const actorCommitHandler = createDelegatedBookingCommitHandler({ binding, rpc });
@@ -318,6 +322,7 @@ async function main() {
         const path = new URL(request.url).pathname;
         if (path === ownerAgentTargetPath) return readOwnerAgentTarget(request);
         if (path.startsWith('/api/v2/authority/actors/')) return actorRevokeHandler(request);
+        if (path.startsWith('/api/v2/authority/booker-profiles/')) return profileDeleteHandler(request);
         if (path.startsWith('/api/v2/delegated/step-ups/')) return actorStepUpHandler(request);
         if (path === '/api/v2/delegated/bookings/prepare') return actorPrepareHandler(request);
         if (path === '/api/v2/delegated/bookings') return actorCommitHandler(request);
@@ -1196,13 +1201,49 @@ async function main() {
       !JSON.stringify(consumedStatus).includes(bookingReviewId) && !JSON.stringify(missingStatus).includes(missingReviewId));
     record();
 
-    stage = 'own deletion and exact retry remove PII without a second event';
+    stage = 'profile deletion HTTP refuses other owners, agents and stale revisions';
+    const deleteProfileOverHttp = async (profileId, authorization, status, expectedRevision = 1) => {
+      const signal = AbortSignal.timeout(10_000);
+      const response = await fetch(`${httpProof.origin}/api/v2/authority/booker-profiles/${profileId}/delete`, {
+        method: 'POST', credentials: 'omit', redirect: 'error', signal,
+        headers: { authorization, origin: httpProof.origin, 'content-type': PROJECT_S_V2_CONTRACT_MEDIA_TYPE },
+        body: JSON.stringify({ expectedRevision }),
+      });
+      check(response.status === status);
+      const wire = await readActorResponse(response, authorization.slice('Bearer '.length), signal);
+      if (response.ok) return v2BookerProfileDeletedResponseSchema.parse(JSON.parse(wire)).data;
+      check(!wire.includes(profileId));
+      const { error } = v2ProblemEnvelopeSchema.parse(JSON.parse(wire));
+      check(error.status === status);
+      return withoutRequestId(error);
+    };
+    const foreignProfile = await deleteProfileOverHttp(created.profileId, b.authorization, 403);
+    const absentProfile = await deleteProfileOverHttp(randomUUID(), b.authorization, 403);
+    check(foreignProfile.code === 'FORBIDDEN' && JSON.stringify(foreignProfile) === JSON.stringify(absentProfile));
+    const beforeAgentDeleteRpc = httpRpcCalls;
+    const deniedAgentDelete = await deleteProfileOverHttp(created.profileId, `Bearer ${registered.credential}`, 401);
+    check(deniedAgentDelete.code === 'AUTHENTICATION_REQUIRED' && httpRpcCalls === beforeAgentDeleteRpc);
+    const staleProfile = await deleteProfileOverHttp(created.profileId, a.authorization, 409, 2);
+    check(staleProfile.code === 'VERSION_CONFLICT');
+    check(sql(`select count(*) from private.v2_booker_profiles where profile_id=${literal(created.profileId)}
+      and state='active' and name is not null and email is not null and guest_time_zone is not null;`) === '1');
+    httpRecord();
+
+    stage = 'own profile deletion over real HTTP and exact retry remove PII with one event';
+    const beforeDeleteAuth = httpAuthCalls;
+    const beforeDeleteRpc = httpRpcCalls;
+    const httpDeleted = await deleteProfileOverHttp(created.profileId, a.authorization, 200);
+    const httpDeleteRetry = await deleteProfileOverHttp(created.profileId, a.authorization, 200);
+    check(httpAuthCalls === beforeDeleteAuth + 2 && httpRpcCalls === beforeDeleteRpc + 2);
+    check(httpDeleted.profileId === created.profileId && httpDeleted.state === 'deleted' &&
+      JSON.stringify(httpDeleted) === JSON.stringify(httpDeleteRetry));
+    httpRecord();
     const deleted = await deleteReviewedBookerProfile({ context: await reauthenticate(a),
       profileId: created.profileId, input: { expectedRevision: 1 }, binding, rpc });
     const retry = await deleteReviewedBookerProfile({ context: await reauthenticate(a),
       profileId: created.profileId, input: { expectedRevision: 1 }, binding, rpc });
     check(deleted.profileId === created.profileId && deleted.state === 'deleted' &&
-      JSON.stringify(deleted) === JSON.stringify(retry));
+      JSON.stringify(deleted) === JSON.stringify(retry) && JSON.stringify(deleted) === JSON.stringify(httpDeleted));
     check(sql(`select count(*) from private.v2_booker_profiles where profile_id=${literal(created.profileId)}
       and state='deleted' and name is null and email is null and guest_time_zone is null and deleted_at is not null;`) === '1');
     check(sql(`select count(*) from private.v2_authority_events where instance_id=${literal(binding.instanceId)}
@@ -1258,6 +1299,9 @@ async function main() {
       and state='invalidated' and summary is null;`) === '1');
     check(sql(`select count(*) from private.v2_step_up_preparations where instance_id=${literal(binding.instanceId)}
       and epoch=1 and principal_id=${literal(a.context.principalId)} and summary is not null;`) === '0');
+    check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)}
+      and meeting_type_id=${literal(meeting.data.id)} and start_time=${literal(slots[2].startAt)}::timestamptz
+      and status='confirmed';`) === '1');
     check(sql(`select count(*) from (
       select to_jsonb(g) as payload from private.v2_step_up_grants g where instance_id=${literal(binding.instanceId)} and epoch=1
       union all select to_jsonb(s) from private.v2_step_up_preparations s where instance_id=${literal(binding.instanceId)} and epoch=1

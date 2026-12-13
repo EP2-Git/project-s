@@ -4,9 +4,10 @@ This internal unit implements the reviewed-profile portion of accepted
 [ADR 0004](adr/0004-bounded-mandate-implementation.md) under
 [#17](https://github.com/EP2-Git/project-s/issues/17). A verified principal can
 record immutable normalized `{name,email,guestTimeZone}` details and explicitly
-delete them. It configures no instance and exposes no HTTP, UI, SDK or MCP
-operation. A profile is neither booking authority nor permission to monitor an
-agent. The existing app and labelled Authority Lab are unchanged.
+delete them. A private HTTP deletion factory is constructed only on the
+disposable proof listener. No instance is configured and no application, UI,
+SDK or MCP operation is exposed. A profile is neither booking authority nor
+permission to monitor an agent.
 
 ## Authentication, storage and privacy
 
@@ -41,6 +42,23 @@ another event. Another principal's reference and an unknown reference receive
 the same minimal refusal. Deleting an expired profile is allowed. Audit failure
 rolls back both state and event sequence; deletion does not remove a booking or
 claim erasure from an operator's backups.
+
+## Private HTTP deletion proof
+
+The factory accepts only `POST /api/v2/authority/booker-profiles/{profileId}/delete`
+with a strict `{expectedRevision}` JSON body. It uses the existing principal
+action boundary for fresh account verification, browser origin checking and
+bounded reads. The database checks ownership and revision. Success returns only
+`profileId`, `state` and `deletedAt` in the private v2 envelope. Refusals are
+redacted and the responses are non-cacheable.
+
+The disposable HTTP fixture checks that another account sees the same refusal
+for an existing or missing profile, agent credentials cannot call the RPC,
+and a stale revision preserves the profile. The owner deletes it and retries
+with the original revision. The same acknowledgement and one audit event
+remain. Database assertions check removal of profile details and
+dependent approval summaries, invalidation of outstanding authority, and
+preservation of the already committed booking.
 
 ## Proof and remaining gates
 

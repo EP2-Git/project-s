@@ -53,6 +53,15 @@ const credentialRefusals = {
   AUTHORITY_BUSY: refusals.AUTHORITY_BUSY,
   INTERNAL_ERROR: refusals.INTERNAL_ERROR,
 } as const satisfies Partial<Record<V2ProblemCode, { status: number; detail: string }>>;
+const reviewedProfileRefusals = {
+  AUTHENTICATION_REQUIRED: refusals.AUTHENTICATION_REQUIRED,
+  FORBIDDEN: refusals.FORBIDDEN,
+  VALIDATION_ERROR: { status: 400, detail: 'The reviewed profile request is invalid.' },
+  NOT_FOUND: { status: 404, detail: 'No reviewed profile endpoint matches this request.' },
+  VERSION_CONFLICT: refusals.VERSION_CONFLICT,
+  AUTHORITY_BUSY: refusals.AUTHORITY_BUSY,
+  INTERNAL_ERROR: refusals.INTERNAL_ERROR,
+} as const satisfies Partial<Record<V2ProblemCode, { status: number; detail: string }>>;
 export const refuseStepUpHttp: (code: RefusalCode) => never = (code) => {
   const refusal = refusals[code];
   throw new ActorCredentialError(code, refusal.status, refusal.detail);
@@ -115,6 +124,9 @@ export const delegatedBookingHttpProblem = (error: unknown, requestId: string): 
 
 export const actorCredentialHttpProblem = (error: unknown, requestId: string): Response =>
   authorityHttpProblem(error, requestId, credentialRefusals, 'Project S credential request failed');
+
+export const reviewedProfileHttpProblem = (error: unknown, requestId: string): Response =>
+  authorityHttpProblem(error, requestId, reviewedProfileRefusals, 'Project S reviewed profile request failed');
 
 export const delegatedBookingHttpStepUp = (stepUp: V2ProblemStepUp, requestId: string): Response =>
   authorityHttpProblemResponse(requestId, {
