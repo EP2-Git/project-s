@@ -125,6 +125,9 @@ local data while evaluating it.
   specifies the credential, v2 contract, step-up, lock and synthetic retention
   choices. C1-C4 are accepted in [ADR 0004](adr/0004-bounded-mandate-implementation.md);
   implementation/proof and enablement remain gated. It does not reopen D1-D5.
+- [Booking approval status and requester display](rfcs/booking-approval-experience.md)
+  proposes minimal owner-visible outcomes on reopening a request and a registered
+  requester label while pending. It requires explicit design review.
 - [0.1.1 repository operations evidence](repository-evidence-0.1.1-prealpha.md)
   records the public draft, taxonomy, milestones, Issues, Discussions, and
   remaining manual gates.

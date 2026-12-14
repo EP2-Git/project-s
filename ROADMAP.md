@@ -105,6 +105,11 @@ recovery through the same disposable HTTP listener. The proof recovers a lost
 commit response and refuses a slot taken after approval.
 The normal application and agent routes remain gated.
 
+The proposed [booking approval status and requester display](docs/rfcs/booking-approval-experience.md)
+asks whether the signed-in owner can see minimal outcomes on reopening a link
+and the registered agent's name while the request is pending. These disclosure
+choices require explicit review before implementation.
+
 ## Later — 0.3.0-prealpha: Bilateral agent proof
 
 **Goal:** independently authorized guest-side and host-side agents coordinate one
