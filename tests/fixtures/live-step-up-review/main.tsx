@@ -3,51 +3,70 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Toaster } from '@/components/ui/sonner';
 import { readBoundedText } from '@project-s/contracts';
-import { v2ActorRevokeInputSchema, v2UuidSchema } from '@project-s/contracts/v2';
+import { v2ActorRevokeInputSchema, v2BookerProfileDeleteInputSchema, v2UuidSchema } from '@project-s/contracts/v2';
 import { Button } from '@/components/ui/button';
 import ActorCredentialRevoke from '@/features/actor-credential-revoke/ActorCredentialRevoke';
+import BookerProfileRemoval from '@/features/booker-profile-removal/BookerProfileRemoval';
 import StepUpReview from '@/features/step-up-review/StepUpReview';
 import { useAuth } from '@/hooks/useAuth';
 import { authRoute } from '@/lib/auth';
 import Login from '@/pages/Login';
 import { createActorCredentialRevokeClient } from '@/services/actorCredentialRevokeClient';
+import { createReviewedBookerProfileDeleteClient } from '@/services/reviewedBookerProfileDeleteClient';
 import { createStepUpReviewClient } from '@/services/stepUpReviewClient';
 import '@/index.css';
 import { ownerAgentAccessReference, ownerAgentTargetPath } from './revoke-target.mjs';
+import { ownerProfileAccessReference, ownerProfileTargetPath } from './profile-target.mjs';
 
-type AgentTarget = { actorId: string; expectedRevision: number };
+type ControlKind = 'agent' | 'profile';
+type ControlTarget = { reference: string; expectedRevision: number };
 
-function OwnedRevocation({ token, principalId }: { token: string; principalId: string }) {
-  const [target, setTarget] = useState<AgentTarget | 'unavailable' | null>(null);
-  const client = useMemo(() => createActorCredentialRevokeClient({
-    baseUrl: window.location.origin, accessToken: token,
-  }), [token]);
+function OwnedControl({ token, principalId, kind }: { token: string; principalId: string; kind: ControlKind }) {
+  const [selection, setSelection] = useState<{ token: string; target: ControlTarget | 'unavailable' } | null>(null);
+  const operation = useMemo(() => {
+    const options = { baseUrl: window.location.origin, accessToken: token };
+    return kind === 'agent'
+      ? { kind: 'agent', client: createActorCredentialRevokeClient(options) } as const
+      : { kind: 'profile', client: createReviewedBookerProfileDeleteClient(options) } as const;
+  }, [kind, token]);
   useEffect(() => {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
     const load = async () => {
-      const response = await fetch(ownerAgentTargetPath, {
+      const path = kind === 'agent' ? ownerAgentTargetPath : ownerProfileTargetPath;
+      const response = await fetch(path, {
         signal, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
         headers: { authorization: `Bearer ${token}` },
       });
-      if (!response.ok) throw new Error('Agent unavailable.');
+      if (!response.ok) throw new Error('Control unavailable.');
       const text = await readBoundedText(response.body, 256, {
         signal, declaredLength: response.headers.get('content-length'),
       });
-      const { actorId, ...revision } = JSON.parse(text);
-      const id = v2UuidSchema.parse(actorId);
-      const input = v2ActorRevokeInputSchema.parse(revision);
-      if (!controller.signal.aborted) setTarget({ actorId: id, ...input });
+      const key = kind === 'agent' ? 'actorId' : 'profileId';
+      const { [key]: reference, ...revision } = JSON.parse(text);
+      const id = v2UuidSchema.parse(reference);
+      const schema = kind === 'agent' ? v2ActorRevokeInputSchema : v2BookerProfileDeleteInputSchema;
+      const input = schema.parse(revision);
+      if (!signal.aborted) setSelection({ token, target: { reference: id, ...input } });
+      else if (!controller.signal.aborted) setSelection({ token, target: 'unavailable' });
     };
     void load().catch(() => {
-      if (!controller.signal.aborted) setTarget('unavailable');
+      if (!controller.signal.aborted) setSelection({ token, target: 'unavailable' });
     });
     return () => controller.abort();
-  }, [token]);
+  }, [kind, token]);
 
-  if (target === null) return <p role="status" className="mx-auto max-w-2xl p-6">Checking agent access…</p>;
-  if (target === 'unavailable') return <h1 className="mx-auto max-w-2xl p-6 text-xl">Agent access unavailable</h1>;
-  return <ActorCredentialRevoke target={target} sessionKey={principalId} client={client} />;
+  const target = selection?.token === token ? selection.target : null;
+  if (target === null) return <p role="status" className="mx-auto max-w-2xl p-6">
+    {kind === 'agent' ? 'Checking agent access…' : 'Checking booking details…'}
+  </p>;
+  if (target === 'unavailable') return <h1 className="mx-auto max-w-2xl p-6 text-xl">
+    {kind === 'agent' ? 'Agent access unavailable' : 'Booking details unavailable'}
+  </h1>;
+  const { reference, expectedRevision } = target;
+  return operation.kind === 'agent'
+    ? <ActorCredentialRevoke target={{ actorId: reference, expectedRevision }} sessionKey={principalId} client={operation.client} />
+    : <BookerProfileRemoval target={{ profileId: reference, expectedRevision }} sessionKey={principalId} client={operation.client} />;
 }
 
 // This entry is built and served only by the guarded disposable browser proof.
@@ -69,7 +88,8 @@ export function LiveReview() {
   const reference = v2UuidSchema.safeParse(match?.[1]);
   const reviewId = !location.search && reference.success ? reference.data : '';
   const destination = location.pathname + location.search + location.hash;
-  const revokeJourney = reviewId === ownerAgentAccessReference;
+  const controlKind = reviewId === ownerAgentAccessReference ? 'agent'
+    : reviewId === ownerProfileAccessReference ? 'profile' : null;
   const signOut = async () => {
     if (signingOut) return;
     setSigningOut(true);
@@ -83,12 +103,14 @@ export function LiveReview() {
           <Button type="button" variant="outline" className="min-h-11" onClick={() => void signOut()}>Sign out</Button>
         </div>
       )}
-      {loading ? <p role="status" className="mx-auto max-w-2xl p-6">Checking your sign-in…</p> : revokeJourney ? (
+      {loading ? <p role="status" className="mx-auto max-w-2xl p-6">Checking your sign-in…</p> : controlKind ? (
         !signingOut && token && principalId && nonAnonymous ? (
-          <OwnedRevocation key={principalId} token={token} principalId={principalId} />
+          <OwnedControl key={JSON.stringify([principalId, controlKind])} token={token} principalId={principalId} kind={controlKind} />
         ) : (
           <section className="mx-auto max-w-2xl space-y-4 p-6">
-            <h1 className="text-xl font-semibold">Sign in to manage agent access</h1>
+            <h1 className="text-xl font-semibold">
+              {controlKind === 'agent' ? 'Sign in to manage agent access' : 'Sign in to manage booking details'}
+            </h1>
             <Button type="button" className="min-h-11" onClick={() => navigate(authRoute('/login', destination))}>Sign in</Button>
           </section>
         )

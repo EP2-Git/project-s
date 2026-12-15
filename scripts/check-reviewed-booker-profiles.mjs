@@ -7,6 +7,7 @@ import { provePostgrestStatementTimeout } from './lib/postgrest-statement-timeou
 import { PROJECT_S_MCP_PROTOCOL_VERSION, startProjectSActorMcpClient } from './lib/project-s-mcp-client.mjs';
 import { startStepUpHttpProof } from './lib/step-up-http-proof.mjs';
 import { ownerAgentTargetPath } from '../tests/fixtures/live-step-up-review/revoke-target.mjs';
+import { ownerProfileTargetPath } from '../tests/fixtures/live-step-up-review/profile-target.mjs';
 
 // This proof owns only disposable, synthetic fixtures. It never enables an app route,
 // resets a stack, accepts a remote endpoint or prints credentials/PII/SQL errors.
@@ -133,6 +134,8 @@ async function main() {
   let ownerAgentTarget;
   let dropActorRevokeFor;
   let droppedActorRevokeResponses = 0;
+  let ownerProfileTarget;
+  let dropProfileDeleteFor;
   let httpAuthCalls = 0;
   let httpRpcCalls = 0;
   let httpPassed = 0;
@@ -302,25 +305,26 @@ async function main() {
     const actorPrepareHandler = createDelegatedBookingPrepareHandler({ binding, rpc });
     const actorCommitHandler = createDelegatedBookingCommitHandler({ binding, rpc });
     const actorReceiptHandler = createDelegatedBookingReceiptHandler({ binding, rpc });
-    const readOwnerAgentTarget = async (request) => {
+    const readOwnerTarget = async (request, selected) => {
       const headers = { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
       const denied = () => new Response(null, { status: 403, headers });
-      const target = ownerAgentTarget;
+      const target = selected();
       const origin = request.headers.get('origin');
       if (!target || request.method !== 'GET' || request.url.includes('?') ||
           (origin !== null && origin !== binding.audience)) return denied();
       try {
         const owner = await authenticatePrincipal({ authorization: request.headers.get('authorization'),
           requestId: randomUUID(), transport: 'http', binding, auth: server.auth });
-        if (owner.principalId !== target.principalId || ownerAgentTarget !== target) return denied();
-        return Response.json({ actorId: target.actorId, expectedRevision: target.expectedRevision }, { headers });
+        if (owner.principalId !== target.principalId || selected() !== target) return denied();
+        return Response.json(target.controlTarget, { headers });
       } catch { return denied(); }
     };
     httpProof = await startStepUpHttpProof({
       handler: (request) => {
         if (!configured) return new Response('Synthetic proof is not configured.', { status: 503 });
         const path = new URL(request.url).pathname;
-        if (path === ownerAgentTargetPath) return readOwnerAgentTarget(request);
+        if (path === ownerAgentTargetPath) return readOwnerTarget(request, () => ownerAgentTarget);
+        if (path === ownerProfileTargetPath) return readOwnerTarget(request, () => ownerProfileTarget);
         if (path.startsWith('/api/v2/authority/actors/')) return actorRevokeHandler(request);
         if (path.startsWith('/api/v2/authority/booker-profiles/')) return profileDeleteHandler(request);
         if (path.startsWith('/api/v2/delegated/step-ups/')) return actorStepUpHandler(request);
@@ -332,6 +336,11 @@ async function main() {
       },
       dropResponse: (request, response) => {
         const path = new URL(request.url).pathname;
+        if (dropProfileDeleteFor && request.method === 'POST' && response.status === 200 &&
+            path === `/api/v2/authority/booker-profiles/${dropProfileDeleteFor}/delete`) {
+          dropProfileDeleteFor = undefined;
+          return true;
+        }
         if (dropActorRevokeFor && request.method === 'POST' && response.status === 200 &&
             path === `/api/v2/authority/actors/${dropActorRevokeFor}/revoke`) {
           dropActorRevokeFor = undefined;
@@ -1229,6 +1238,32 @@ async function main() {
       and state='active' and name is not null and email is not null and guest_time_zone is not null;`) === '1');
     httpRecord();
 
+    if (browserProof) {
+      stage = 'signed-in owner removes the selected booking details using the browser';
+      const controlTarget = { profileId: created.profileId, expectedRevision: created.revision };
+      ownerProfileTarget = { principalId: a.context.principalId, controlTarget };
+      dropProfileDeleteFor = created.profileId;
+      const beforeBrowserDeleteAuth = httpAuthCalls;
+      const beforeBrowserDeleteRpc = httpRpcCalls;
+      try {
+        // Check the redacted empty response using native HTTP. Chromium may
+        // discard its body before Playwright can read it.
+        const denied = await fetch(`${httpProof.origin}${ownerProfileTargetPath}`, {
+          credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10_000),
+          headers: { authorization: b.authorization },
+        });
+        check(denied.status === 403 && denied.headers.get('cache-control') === 'no-store' &&
+          await denied.text() === '');
+        await browserProof.removeProfile(controlTarget);
+        check(dropProfileDeleteFor === undefined &&
+          httpAuthCalls === beforeBrowserDeleteAuth + 2 && httpRpcCalls === beforeBrowserDeleteRpc + 2);
+        browserPassed += 1;
+      } finally {
+        ownerProfileTarget = undefined;
+        dropProfileDeleteFor = undefined;
+      }
+    }
+
     stage = 'own profile deletion over real HTTP and exact retry remove PII with one event';
     const beforeDeleteAuth = httpAuthCalls;
     const beforeDeleteRpc = httpRpcCalls;
@@ -1339,7 +1374,8 @@ async function main() {
     const beforeRevokeAuth = httpAuthCalls;
     const beforeRevokeRpc = httpRpcCalls;
     if (browserProof) {
-      ownerAgentTarget = { principalId: a.context.principalId, actorId: registered.actorId, expectedRevision: registered.revision };
+      ownerAgentTarget = { principalId: a.context.principalId,
+        controlTarget: { actorId: registered.actorId, expectedRevision: registered.revision } };
       dropActorRevokeFor = registered.actorId;
       try {
         // Chromium's DevTools does not always retain an empty denial body.
@@ -1481,7 +1517,7 @@ async function main() {
     }
   }
   check(!failed);
-  if (browserRequested) check(browserPassed === 4 && browserSignedOut);
+  if (browserRequested) check(browserPassed === 5 && browserSignedOut);
   console.log(`Reviewed profiles, mandate controls, delegated preparations and exact step-up commit: ${passed} live Auth/RPC checks passed; synthetic fixtures removed; application routes remain disabled.`);
   console.log(`Step-up client to loopback HTTP, real Auth and SQL: ${httpPassed} integration checks passed; listener closed; no application route enabled.`);
   if (browserRequested) {
