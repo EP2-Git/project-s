@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import AxeBuilder from '@axe-core/playwright';
 import { chromium, expect } from '@playwright/test';
 import { ownerAgentAccessReference, ownerAgentTargetPath } from '../../tests/fixtures/live-step-up-review/revoke-target.mjs';
+import { ownerProfileAccessReference, ownerProfileTargetPath } from '../../tests/fixtures/live-step-up-review/profile-target.mjs';
 
 // Guarded disposable-browser proof only. Authentication uses the normal Login
 // UI; no route interception, storage injection, HAR, tracing or Auth-body logs.
@@ -25,6 +26,9 @@ const stages = new Set([
   'decline acknowledgement', 'foreign agent control login', 'foreign agent control refusal',
   'owner agent control login', 'owner agent revoke', 'owner agent revoke uncertainty',
   'owner agent revoke retry', 'owner agent revoke acknowledgement',
+  'foreign profile control login', 'foreign profile control refusal',
+  'owner profile control login', 'owner profile remove', 'owner profile remove uncertainty',
+  'owner profile remove retry', 'owner profile remove acknowledgement',
   'browser context shutdown', 'browser shutdown',
 ]);
 const check = (condition) => { if (!condition) throw new Error(failure); };
@@ -244,6 +248,81 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
   let signOutReview;
 
   return {
+    removeProfile: ({ profileId, expectedRevision }) => safe(async () => {
+      const signInHeading = 'Sign in to manage booking details';
+      const removeName = 'Remove these booking details';
+      const path = `/api/v2/authority/booker-profiles/${profileId}/delete`;
+      const body = JSON.stringify({ expectedRevision });
+      const watchRemovals = (page) => {
+        const requests = [];
+        let valid = true;
+        page.on('request', (request) => {
+          try {
+            const url = new URL(request.url());
+            if (url.origin === base && url.pathname.startsWith('/api/v2/authority/booker-profiles/')) {
+              requests.push({ method: request.method(), path: url.pathname + url.search, body: request.postData() });
+            }
+          } catch { valid = false; }
+        });
+        return (count) => check(valid && same(requests,
+          Array.from({ length: count }, () => ({ method: 'POST', path, body }))));
+      };
+      await inContext(phone, async (page) => {
+        const verifyRequests = watchRemovals(page);
+        report('foreign profile control login');
+        const [targetResponse] = await Promise.all([
+          page.waitForResponse(`${base}${ownerProfileTargetPath}`),
+          signIn(page, ownerProfileAccessReference, other, undefined, signInHeading),
+        ]);
+        report('foreign profile control refusal');
+        check(targetResponse.request().method() === 'GET' && targetResponse.status() === 403);
+        await expect(page.getByRole('heading', { name: 'Booking details unavailable', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: removeName, exact: true })).toHaveCount(0);
+        await expect(page.getByText(profileId, { exact: true })).toHaveCount(0);
+        verifyRequests(0);
+        await accessible(page);
+      });
+      await inContext(phone, async (page) => {
+        const verifyRequests = watchRemovals(page);
+        report('owner profile control login');
+        await signIn(page, ownerProfileAccessReference, owner, undefined, signInHeading);
+        await expect(page.getByRole('heading', { name: 'Manage booking details', exact: true })).toBeVisible();
+        const remove = page.getByRole('button', { name: removeName, exact: true });
+        await expect(remove).toBeEnabled();
+        await expect(remove).toHaveAccessibleDescription(/Unused permissions and approvals.*Existing bookings keep their current status/);
+        await expect(page.getByText(profileId, { exact: true })).toHaveCount(0);
+        verifyRequests(0);
+        await accessible(page);
+        await capture(page, 'profile-remove-phone');
+        report('owner profile remove');
+        await remove.focus();
+        await expect(remove).toBeFocused();
+        verifyRequests(0);
+        await page.keyboard.press('Enter');
+        report('owner profile remove uncertainty');
+        const unavailable = page.getByRole('heading', { name: 'Removal result unavailable', exact: true });
+        await expect(unavailable).toBeVisible();
+        await expect(unavailable).toBeFocused();
+        await expect(page.getByRole('heading', { name: 'Booking details removed', exact: true })).toHaveCount(0);
+        verifyRequests(1);
+        await accessible(page);
+        report('owner profile remove retry');
+        const retry = page.getByRole('button', { name: 'Retry removal', exact: true });
+        await retry.focus();
+        await expect(retry).toBeFocused();
+        await page.keyboard.press('Space');
+        report('owner profile remove acknowledgement');
+        const removed = page.getByRole('heading', { name: 'Booking details removed', exact: true });
+        await expect(removed).toBeVisible();
+        await expect(removed).toBeFocused();
+        await expect(page.getByRole('button', { name: removeName, exact: true })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Retry removal', exact: true })).toHaveCount(0);
+        await expect(page.getByText(profileId, { exact: true })).toHaveCount(0);
+        verifyRequests(2);
+        await accessible(page);
+        await capture(page, 'profile-removed-phone');
+      });
+    }),
     revokeActor: ({ actorId, expectedRevision }) => safe(async () => {
       const signInHeading = 'Sign in to manage agent access';
       const revokeName = 'Revoke this agent’s access';

@@ -60,6 +60,15 @@ remain. Database assertions check removal of profile details and
 dependent approval summaries, invalidation of outstanding authority, and
 preservation of the already committed booking.
 
+The disposable browser fixture uses normal sign-in and shows the signed-in
+owner a single removal control for the selected synthetic profile. A second
+account sees a generic unavailable screen. The phone-sized keyboard journey
+checks the effect of removal before acting, drops the first committed response,
+and retries the same request. The acknowledgement appears after the verified
+result. The same database assertions verify the browser action and its retry.
+The synthetic screenshots show the control and result without displaying
+saved booking details.
+
 ## Proof and remaining gates
 
 Identical bounded Node/Deno adapter vectors cover strict inputs, normalization,
