@@ -49,6 +49,7 @@ create table project_s_delegated_races.cases (
   label text primary key,
   provider text not null,
   slot_start timestamptz not null,
+  profile_id uuid not null,
   mandate_id uuid not null,
   preparation_id uuid not null,
   review_id uuid,
@@ -107,6 +108,9 @@ begin
       response := case when fixture.review_id is null then public.project_s_revoke_mandate_v2(
         project_s_delegated_races.issuer(),fixture.mandate_id,1)
         else public.project_s_revoke_step_up_v2(project_s_delegated_races.issuer(),fixture.review_id,2) end;
+    when 'delete-profile' then
+      response := public.project_s_delete_booker_profile_v2(
+        project_s_delegated_races.issuer(),fixture.profile_id,1);
     when 'read' then
       response := public.project_s_read_delegated_booking_receipt_v2(project_s_delegated_races.actor(),(
         select receipt_id from private.v2_booking_receipts
@@ -157,22 +161,32 @@ declare
 begin
   insert into public.specific_date_availabilities(user_id,date,status,start_time,end_time)
   values (project_s_delegated_races.id('host'),fixture_day,'available','08:00','18:00');
-  insert into project_s_delegated_races.cases(label,provider,slot_start,mandate_id,preparation_id)
+  insert into project_s_delegated_races.cases(label,provider,slot_start,profile_id,mandate_id,preparation_id)
   select label,case when label like 'standing-%' then 'local_mandate' else 'principal_step_up' end,
-    day_start + slot_offset,project_s_delegated_races.id('mandate-' || label),
+    day_start + slot_offset,
+    project_s_delegated_races.id(case when label like 'step-up-profile-%' then 'profile-' || label else 'profile' end),
+    project_s_delegated_races.id('mandate-' || label),
     project_s_delegated_races.id('preparation-' || label)
   from (values
     ('standing-v1-first',interval '9 hours'),('step-up-v1-first',interval '10 hours'),
     ('standing-v2-first',interval '11 hours'),('step-up-v2-first',interval '12 hours'),
     ('standing-revoke-first',interval '13 hours'),('standing-commit-first',interval '14 hours'),
     ('step-up-revoke-first',interval '15 hours'),('step-up-commit-first',interval '16 hours'),
-    ('step-up-timeout',interval '17 hours')
+    ('step-up-timeout',interval '17 hours'),
+    ('step-up-profile-delete-first',interval '9 hours 30 minutes'),
+    ('step-up-profile-commit-first',interval '10 hours 30 minutes')
   ) fixtures(label,slot_offset);
 
   permission_start := clock_timestamp()+interval '5 seconds';
   for fixture in select * from project_s_delegated_races.cases loop
+    -- Each removal race needs its own profile so it cannot invalidate the
+    -- other case, or any of the existing preparations.
+    if fixture.label like 'step-up-profile-%' then
+      perform public.project_s_create_booker_profile_v2(project_s_delegated_races.issuer(),fixture.profile_id,
+        '{"name":"Synthetic Removal Race Booker","email":"synthetic-removal-booker@example.invalid","guestTimeZone":"UTC"}');
+    end if;
     policy := jsonb_build_object(
-      'actorId',project_s_delegated_races.id('actor'),'profileId',project_s_delegated_races.id('profile'),
+      'actorId',project_s_delegated_races.id('actor'),'profileId',fixture.profile_id,
       'profileRevision',1,'username','synthetic-race-host','meetingTypeId',project_s_delegated_races.id('meeting'),
       'meetingWindowStart',private.v2_mandate_instant(day_start+interval '8 hours'),
       'meetingWindowEnd',private.v2_mandate_instant(day_start+
@@ -368,7 +382,7 @@ from project_s_delegated_races.cases c where c.legacy_token is not null order by
 
 -- Hold the real first operation open, then observe the competing operation
 -- waiting on its transaction before either result can become durable.
-create temporary table revocation_race_results (
+create temporary table authority_race_results (
   label text primary key,
   held jsonb not null,
   contender jsonb not null,
@@ -385,7 +399,7 @@ where instance_id = project_s_delegated_races.id('instance')
   and principal_id = project_s_delegated_races.id('issuer')
   and epoch = 1;
 
-create function pg_temp.run_revocation_race(p_label text, p_first text, p_second text)
+create function pg_temp.run_authority_race(p_label text, p_first text, p_second text)
 returns void
 language plpgsql
 set search_path = pg_catalog
@@ -405,7 +419,7 @@ begin
     'select project_s_delegated_races.capture(%L, %L)', p_second, p_label
   )) <> 1 then
     perform extensions.dblink_exec('race_holder', 'rollback');
-    raise exception 'Unable to start revocation race contender';
+    raise exception 'Unable to start authority race contender';
   end if;
   v_blocked := pg_temp.wait_for_blocker('transactionid');
   perform extensions.dblink_exec('race_holder', 'commit');
@@ -414,52 +428,52 @@ begin
   from extensions.dblink_get_result('race_waiter') as r(value jsonb);
   -- The extra result read clears the asynchronous query before connection reuse.
   perform 1 from extensions.dblink_get_result('race_waiter') as r(value jsonb);
-  insert into pg_temp.revocation_race_results values (p_label, v_held, v_contender, v_blocked);
+  insert into pg_temp.authority_race_results values (p_label, v_held, v_contender, v_blocked);
 end;
 $$;
 
-select pg_temp.run_revocation_race('standing-revoke-first', 'revoke', 'v2');
-select pg_temp.run_revocation_race('standing-commit-first', 'v2', 'revoke');
-select pg_temp.run_revocation_race('step-up-revoke-first', 'revoke', 'v2');
-select pg_temp.run_revocation_race('step-up-commit-first', 'v2', 'revoke');
+select pg_temp.run_authority_race('standing-revoke-first', 'revoke', 'v2');
+select pg_temp.run_authority_race('standing-commit-first', 'v2', 'revoke');
+select pg_temp.run_authority_race('step-up-revoke-first', 'revoke', 'v2');
+select pg_temp.run_authority_race('step-up-commit-first', 'v2', 'revoke');
 
 select ok(observed_blocker, label || ' contender waits on the exact holder transaction at the principal fence')
-from revocation_race_results order by label;
+from authority_race_results order by label;
 
 select is(held #>> '{response,state}', 'revoked', label || ' issuer revocation wins')
-from revocation_race_results where label like '%-revoke-first' order by label;
+from authority_race_results where label like '%-revoke-first' order by label;
 select is(contender, '{"ok":false,"code":"PT403","message":"FORBIDDEN"}'::jsonb,
   label || ' waiting commit sees the revocation and is refused')
-from revocation_race_results where label like '%-revoke-first' order by label;
+from authority_race_results where label like '%-revoke-first' order by label;
 select is(
   project_s_delegated_races.capture('v2', label),
   contender,
   label || ' retry still cannot spend the revoked permission'
 )
-from revocation_race_results where label like '%-revoke-first' order by label;
+from authority_race_results where label like '%-revoke-first' order by label;
 
 select is(held #>> '{response,booking,status}', 'confirmed', label || ' delegated commit wins')
-from revocation_race_results where label like '%-commit-first' order by label;
+from authority_race_results where label like '%-commit-first' order by label;
 select is(contender #>> '{response,state}', 'revoked', label || ' the waiting issuer then revokes')
-from revocation_race_results where label like '%-commit-first' order by label;
+from authority_race_results where label like '%-commit-first' order by label;
 select is(
   project_s_delegated_races.capture('v2', label),
   held,
   label || ' the original active credential recovers the identical receipt after revocation'
 )
-from revocation_race_results where label like '%-commit-first' order by label;
+from authority_race_results where label like '%-commit-first' order by label;
 select is(
   project_s_delegated_races.capture('read', label),
   held,
   label || ' the original caller can read the identical confirmed receipt after revocation'
 )
-from revocation_race_results where label like '%-commit-first' order by label;
+from authority_race_results where label like '%-commit-first' order by label;
 select is(
   project_s_delegated_races.capture('v2', label, project_s_delegated_races.id('revocation-new-key-' || label)),
   '{"ok":false,"code":"PT403","message":"FORBIDDEN"}'::jsonb,
   label || ' a new key cannot spend the permission again'
 )
-from revocation_race_results where label like '%-commit-first' order by label;
+from authority_race_results where label like '%-commit-first' order by label;
 
 select is(
   (select count(*) from public.bookings b
@@ -468,7 +482,7 @@ select is(
   c.label || ' durable booking count follows the serialized order'
 )
 from project_s_delegated_races.cases c
-join revocation_race_results result using (label)
+join authority_race_results result using (label)
 order by c.label;
 
 select is(
@@ -480,7 +494,7 @@ select is(
   c.label || ' the one-use receipt fence exists only when booking wins'
 )
 from project_s_delegated_races.cases c
-join revocation_race_results result using (label)
+join authority_race_results result using (label)
 order by c.label;
 
 select ok(
@@ -496,7 +510,7 @@ select ok(
   c.label || ' the durable booking audit precedes the issuer revocation'
 )
 from project_s_delegated_races.cases c
-join revocation_race_results result using (label)
+join authority_race_results result using (label)
 where c.label like '%-commit-first'
 order by c.label;
 
@@ -598,6 +612,88 @@ select is((select event_sequence from private.v2_authority_principals p
   a.event_sequence + 1,'the retry and replay append exactly one authority event')
 from delegated_timeout_attempt a;
 
+create temporary table profile_race_audit_baseline as
+select
+  count(*) filter (where action = 'booking_committed') as booked,
+  count(*) filter (where action = 'profile_deleted') as deleted
+from private.v2_authority_events
+where (instance_id, epoch, principal_id) =
+  (project_s_delegated_races.id('instance'), 1, project_s_delegated_races.id('issuer'));
+
+select pg_temp.run_authority_race('step-up-profile-delete-first', 'delete-profile', 'v2');
+select pg_temp.run_authority_race('step-up-profile-commit-first', 'v2', 'delete-profile');
+
+create temporary view profile_race_results as
+select c.*, r.observed_blocker,
+  case when c.label = 'step-up-profile-commit-first' then r.held else r.contender end as booking,
+  case when c.label = 'step-up-profile-commit-first' then r.contender else r.held end as removal
+from project_s_delegated_races.cases c join authority_race_results r using (label)
+where c.label like 'step-up-profile-%';
+
+select ok(observed_blocker, label || ' waits on the exact holder at the principal fence')
+from profile_race_results order by label;
+select is(removal #>> '{response,state}', 'deleted', label || ' profile removal succeeds')
+from profile_race_results order by label;
+select is(project_s_delegated_races.capture('delete-profile', label), removal,
+  label || ' repeated profile removal recovers the same acknowledgement')
+from profile_race_results order by label;
+
+select is(booking, '{"ok":false,"code":"PT403","message":"FORBIDDEN"}'::jsonb,
+  'removal first refuses the approved booking')
+from profile_race_results where label = 'step-up-profile-delete-first';
+select is(booking #>> '{response,booking,status}', 'confirmed',
+  'booking first confirms the approved slot')
+from profile_race_results where label = 'step-up-profile-commit-first';
+select is(project_s_delegated_races.capture('v2', label), booking,
+  label || ' exact booking retry returns the original result')
+from profile_race_results order by label;
+select is(project_s_delegated_races.capture('read', label), booking,
+  'the original actor can still read the confirmed receipt after profile removal')
+from profile_race_results where label = 'step-up-profile-commit-first';
+select is(project_s_delegated_races.capture('v2', label, project_s_delegated_races.id('profile-retry-new-key')),
+  '{"ok":false,"code":"PT403","message":"FORBIDDEN"}'::jsonb,
+  'a new key cannot spend the approved permission after profile removal')
+from profile_race_results where label = 'step-up-profile-commit-first';
+
+select is((select count(*) from public.bookings b
+    where b.user_id = project_s_delegated_races.id('host') and b.start_time = c.slot_start),
+  case when c.label = 'step-up-profile-commit-first' then 1::bigint else 0::bigint end,
+  c.label || ' preserves the correct booking count')
+from profile_race_results c order by c.label;
+select is((select count(*) from private.v2_booking_receipts r where r.mandate_id = c.mandate_id),
+  case when c.label = 'step-up-profile-commit-first' then 1::bigint else 0::bigint end,
+  c.label || ' stores a receipt only when the booking committed')
+from profile_race_results c order by c.label;
+
+select ok(
+  p.state = 'deleted' and p.name is null and p.email is null and p.guest_time_zone is null
+    and u.state = 'invalidated' and u.summary is null and u.invalidated_sequence = p.deleted_sequence
+    and g.state = 'invalidated' and g.revoked_sequence = p.deleted_sequence
+    and a.state = 'invalidated' and a.summary is null
+    and case when c.label = 'step-up-profile-commit-first'
+      then a.invalidated_sequence = r.committed_sequence and r.committed_sequence < p.deleted_sequence
+      else a.invalidated_sequence = p.deleted_sequence end,
+  c.label || ' clears profile data and cached details while preserving the recorded ordering'
+)
+from profile_race_results c
+left join private.v2_booker_profiles p on p.profile_id = c.profile_id
+left join private.v2_step_up_requests u on u.review_id = c.review_id and u.profile_id = c.profile_id
+left join private.v2_step_up_grants g on g.review_id = c.review_id and g.profile_id = c.profile_id
+left join private.v2_step_up_preparations a on a.preparation_id = c.preparation_id and a.profile_id = c.profile_id
+left join private.v2_booking_receipts r on r.mandate_id = c.mandate_id
+order by c.label;
+
+select is(array[
+    count(*) filter (where e.action = 'booking_committed') - baseline.booked,
+    count(*) filter (where e.action = 'profile_deleted') - baseline.deleted
+  ], array[1::bigint, 2::bigint],
+  'both orders record two removals and only one booking, including exact retries')
+from private.v2_authority_events e cross join profile_race_audit_baseline baseline
+where (e.instance_id, e.epoch, e.principal_id) =
+  (project_s_delegated_races.id('instance'), 1, project_s_delegated_races.id('issuer'))
+group by baseline.booked, baseline.deleted;
+
+drop view profile_race_results;
 select is(dblink_disconnect('race_waiter'),'OK','independent race waiter disconnects');
 select is(dblink_disconnect('race_holder'),'OK','independent race holder disconnects');
 select project_s_delegated_races.clean_fixture();
