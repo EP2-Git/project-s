@@ -765,6 +765,28 @@ async function main() {
         origin: httpProof.origin, owner: a.account, other: b.account,
         onStage: (label) => { stage = `real browser ${label}`; },
       });
+      const beforeRecoveryAuth = httpAuthCalls;
+      const beforeRecoveryRpc = httpRpcCalls;
+      const ownerSessionCount = () => sql(`select count(*) from auth.sessions
+        where user_id=${literal(a.context.principalId)};`);
+      await browserProof.recoverRejectedSession({ reviewId, exactReview }, async () => {
+        check(ownerSessionCount() === '2');
+        const result = await a.browser.auth.signOut({ scope: 'others' });
+        check(!result.error && ownerSessionCount() === '1');
+        check((await reauthenticate(a)).principalId === a.context.principalId);
+      });
+      // One rejected browser read never reaches private SQL. The original
+      // native principal is still authenticated, and the fresh browser login
+      // restores the same request without another grant or authority event.
+      check(ownerSessionCount() === '2');
+      check(httpAuthCalls === beforeRecoveryAuth + 3 && httpRpcCalls === beforeRecoveryRpc + 2);
+      check(sql(`select count(*) from private.v2_step_up_grants where review_id=${literal(reviewId)};`) === '0');
+      check(sql(`select count(*) from private.v2_booking_receipts where step_up_review_id=${literal(reviewId)};`) === '0');
+      check(sql(`select count(*) from public.bookings where meeting_type_id=${literal(exactSummary.meetingTypeId)}
+        and start_time=${literal(exactSummary.startAt)}::timestamptz;`) === '0');
+      check(sql(`select event_sequence from private.v2_authority_principals
+        where instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)};`) === unchangedSequence);
+      browserPassed += 1;
       await browserProof.inspectPending({ reviewId, exactReview });
       // Navigation, authentication and review never approve a request.
       check(sql(`select count(*) from private.v2_step_up_grants where review_id=${literal(reviewId)};`) === '0');
@@ -1517,7 +1539,7 @@ async function main() {
     }
   }
   check(!failed);
-  if (browserRequested) check(browserPassed === 5 && browserSignedOut);
+  if (browserRequested) check(browserPassed === 6 && browserSignedOut);
   console.log(`Reviewed profiles, mandate controls, delegated preparations and exact step-up commit: ${passed} live Auth/RPC checks passed; synthetic fixtures removed; application routes remain disabled.`);
   console.log(`Step-up client to loopback HTTP, real Auth and SQL: ${httpPassed} integration checks passed; listener closed; no application route enabled.`);
   if (browserRequested) {

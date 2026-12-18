@@ -119,7 +119,7 @@ export function LiveReview() {
           reviewId={reviewId}
           sessionKey={!signingOut && client && principalId ? principalId : null}
           client={signingOut ? null : client}
-          onSignIn={() => navigate(authRoute('/login', destination))}
+          onSignIn={() => navigate(authRoute('/login', destination), { state: { requireFreshSignIn: true } })}
         />
       )}
     </>

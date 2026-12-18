@@ -104,6 +104,17 @@ separate real account cannot see them. The desktop journey declines a different 
 request through focused keyboard controls; SQL checks that the original
 permission remains valid and no replacement grant was created.
 
+A separate phone journey signs in through the real form, then ends that
+browser session from the fixture owner's other authenticated session. The
+reopened review receives a real authentication refusal, clears its details and
+actions, and offers Sign in. That explicit choice requests a fresh sign-in form
+even if the browser still has a cached session. Keyboard sign-in returns to
+the same review and freshly verifies its details. SQL and HTTP counts show
+that the rejected read never reaches the private RPC and the recovery creates
+no approval, booking or authority event. The navigation state controls only
+the form's automatic return behavior. Server verification still decides
+whether the reviewed request is available.
+
 A later browser approval deliberately loses its successful response after SQL
 commit. The proof checks the retry button can receive a pointer immediately, then
 clicks it on the same mounted phone-sized screen to retry the exact action.
