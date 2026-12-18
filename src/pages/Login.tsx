@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -17,28 +17,40 @@ const Login = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const returnTo = getAuthReturnTo(location.search);
+  const autoReturnGeneration = useRef(0);
+  const navigationState: unknown = location.state;
+  // This navigation hint requests a manual form; it never supplies authority.
+  const requireFreshSignIn = isApprovalReviewDestination(returnTo)
+    && typeof navigationState === 'object' && navigationState !== null && !Array.isArray(navigationState)
+    && 'requireFreshSignIn' in navigationState && navigationState.requireFreshSignIn === true;
 
   // Set dark mode as default
   useEffect(() => {
     document.documentElement.classList.add('dark');
   }, []);
 
-  // Check if user is already logged in
+  // An explicit approval recovery must not bounce through the rejected cache.
   useEffect(() => {
+    const generation = ++autoReturnGeneration.current;
+    if (requireFreshSignIn) return;
     let active = true;
     const checkUser = async () => {
-      const { data } = await supabase.auth.getSession();
-      if (active && data.session) {
-        navigate(returnTo, { replace: true });
-      }
+      try {
+        const { data, error } = await supabase.auth.getSession();
+        if (active && generation === autoReturnGeneration.current && !error && data.session) {
+          navigate(returnTo, { replace: true });
+        }
+      } catch { /* Keep the manual form available without exposing Auth diagnostics. */ }
     };
 
-    checkUser();
+    void checkUser();
     return () => { active = false; };
-  }, [navigate, returnTo]);
+  }, [navigate, returnTo, requireFreshSignIn]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    // A late cached read cannot overrule an explicit sign-in, including failure.
+    autoReturnGeneration.current++;
     setIsSubmitting(true);
 
     try {

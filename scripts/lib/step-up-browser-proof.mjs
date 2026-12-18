@@ -18,6 +18,8 @@ const differenceLabels = {
 const stages = new Set([
   'browser launch', 'phone signed-out review', 'phone login', 'phone pending fields',
   'phone accessibility', 'phone sanitized capture', 'phone sign-out', 'foreign login',
+  'stale session initial login', 'stale session invalidate other sessions',
+  'stale session refused review', 'stale session manual login', 'stale session restored review',
   'foreign review heading', 'foreign private state denial', 'foreign booking denial',
   'foreign accessibility', 'foreign sanitized capture', 'lost approval login', 'lost approval pending fields',
   'lost approval submit', 'lost approval uncertainty', 'same approval retry',
@@ -180,11 +182,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         page.getByText(owner.email, { exact: true }), page.getByText(other.email, { exact: true })],
     });
   };
-  const signIn = async (page, reviewId, account, reviewUrl = `${base}${reviewPath(reviewId)}`,
-    signInHeading = 'Sign in to review this request') => {
-    await page.goto(reviewUrl);
-    await expect(page.getByRole('heading', { name: signInHeading, exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  const submitCredentials = async (page, reviewId, account) => {
     await expect(page).toHaveURL(`${base}${loginPath(reviewId)}`);
     await expect(page.getByRole('heading', { name: 'Welcome back', exact: true })).toBeVisible();
     await page.locator('.animate-scale-in').evaluate(async (card) => {
@@ -205,6 +203,13 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
     await expect(page).toHaveURL(`${base}${reviewPath(reviewId)}`);
     // Check immediately so a transient notification cannot pass by expiring.
     check(await page.getByText('Logged in successfully', { exact: true }).count() === 0);
+  };
+  const signIn = async (page, reviewId, account, reviewUrl = `${base}${reviewPath(reviewId)}`,
+    signInHeading = 'Sign in to review this request') => {
+    await page.goto(reviewUrl);
+    await expect(page.getByRole('heading', { name: signInHeading, exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await submitCredentials(page, reviewId, account);
   };
   const pending = async (page, exact) => {
     const summary = exact.exactSummary;
@@ -388,6 +393,44 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         verifyRequests(2);
         await accessible(page);
         await capture(page, 'agent-revoked-phone');
+      });
+    }),
+    recoverRejectedSession: (input, invalidateOtherSessions) => safe(async () => {
+      const { reviewId, exactReview } = validate(input);
+      check(!signOutReview && typeof invalidateOtherSessions === 'function');
+      await inContext(phone, async (page) => {
+        const observed = observe(page, reviewId);
+        report('stale session initial login');
+        await signIn(page, reviewId, owner);
+        await pending(page, exactReview);
+        observed.assert([observed.read]);
+
+        // The isolated native subscriber signs out its other sessions at Auth.
+        // The browser keeps its original cached session without any injection.
+        report('stale session invalidate other sessions');
+        await invalidateOtherSessions();
+        report('stale session refused review');
+        const [refused] = await Promise.all([
+          page.waitForResponse((response) =>
+            response.url() === `${base}${observed.read.path}` && response.request().method() === 'GET'),
+          page.reload(),
+        ]);
+        check(refused.status() === 401);
+        await expect(page.getByRole('heading', { name: 'Sign in to review this request', exact: true })).toBeVisible();
+        await noPrivateDetails(page, exactReview);
+        await expect(page.getByRole('button', { name: 'Decline this request', exact: true })).toHaveCount(0);
+        observed.assert([observed.read, observed.read]);
+        await accessible(page);
+
+        report('stale session manual login');
+        await page.getByRole('button', { name: 'Sign in', exact: true }).focus();
+        await page.keyboard.press('Enter');
+        await submitCredentials(page, reviewId, owner);
+        report('stale session restored review');
+        await pending(page, exactReview);
+        observed.assert([observed.read, observed.read, observed.read]);
+        await accessible(page);
+        await capture(page, 'stale-session-recovered-phone');
       });
     }),
     inspectPending: (input) => safe(async () => {
