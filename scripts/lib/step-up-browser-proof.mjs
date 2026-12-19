@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import AxeBuilder from '@axe-core/playwright';
 import { chromium, expect } from '@playwright/test';
 import { ownerAgentAccessReference, ownerAgentTargetPath } from '../../tests/fixtures/live-step-up-review/revoke-target.mjs';
+import { ownerProfileAccessReference, ownerProfileTargetPath } from '../../tests/fixtures/live-step-up-review/profile-target.mjs';
 
 // Guarded disposable-browser proof only. Authentication uses the normal Login
 // UI; no route interception, storage injection, HAR, tracing or Auth-body logs.
@@ -17,6 +18,8 @@ const differenceLabels = {
 const stages = new Set([
   'browser launch', 'phone signed-out review', 'phone login', 'phone pending fields',
   'phone accessibility', 'phone sanitized capture', 'phone sign-out', 'foreign login',
+  'stale session initial login', 'stale session invalidate other sessions',
+  'stale session refused review', 'stale session manual login', 'stale session restored review',
   'foreign review heading', 'foreign private state denial', 'foreign booking denial',
   'foreign accessibility', 'foreign sanitized capture', 'lost approval login', 'lost approval pending fields',
   'lost approval submit', 'lost approval uncertainty', 'same approval retry',
@@ -25,6 +28,9 @@ const stages = new Set([
   'decline acknowledgement', 'foreign agent control login', 'foreign agent control refusal',
   'owner agent control login', 'owner agent revoke', 'owner agent revoke uncertainty',
   'owner agent revoke retry', 'owner agent revoke acknowledgement',
+  'foreign profile control login', 'foreign profile control refusal',
+  'owner profile control login', 'owner profile remove', 'owner profile remove uncertainty',
+  'owner profile remove retry', 'owner profile remove acknowledgement',
   'browser context shutdown', 'browser shutdown',
 ]);
 const check = (condition) => { if (!condition) throw new Error(failure); };
@@ -176,11 +182,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         page.getByText(owner.email, { exact: true }), page.getByText(other.email, { exact: true })],
     });
   };
-  const signIn = async (page, reviewId, account, reviewUrl = `${base}${reviewPath(reviewId)}`,
-    signInHeading = 'Sign in to review this request') => {
-    await page.goto(reviewUrl);
-    await expect(page.getByRole('heading', { name: signInHeading, exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  const submitCredentials = async (page, reviewId, account) => {
     await expect(page).toHaveURL(`${base}${loginPath(reviewId)}`);
     await expect(page.getByRole('heading', { name: 'Welcome back', exact: true })).toBeVisible();
     await page.locator('.animate-scale-in').evaluate(async (card) => {
@@ -201,6 +203,13 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
     await expect(page).toHaveURL(`${base}${reviewPath(reviewId)}`);
     // Check immediately so a transient notification cannot pass by expiring.
     check(await page.getByText('Logged in successfully', { exact: true }).count() === 0);
+  };
+  const signIn = async (page, reviewId, account, reviewUrl = `${base}${reviewPath(reviewId)}`,
+    signInHeading = 'Sign in to review this request') => {
+    await page.goto(reviewUrl);
+    await expect(page.getByRole('heading', { name: signInHeading, exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await submitCredentials(page, reviewId, account);
   };
   const pending = async (page, exact) => {
     const summary = exact.exactSummary;
@@ -244,6 +253,81 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
   let signOutReview;
 
   return {
+    removeProfile: ({ profileId, expectedRevision }) => safe(async () => {
+      const signInHeading = 'Sign in to manage booking details';
+      const removeName = 'Remove these booking details';
+      const path = `/api/v2/authority/booker-profiles/${profileId}/delete`;
+      const body = JSON.stringify({ expectedRevision });
+      const watchRemovals = (page) => {
+        const requests = [];
+        let valid = true;
+        page.on('request', (request) => {
+          try {
+            const url = new URL(request.url());
+            if (url.origin === base && url.pathname.startsWith('/api/v2/authority/booker-profiles/')) {
+              requests.push({ method: request.method(), path: url.pathname + url.search, body: request.postData() });
+            }
+          } catch { valid = false; }
+        });
+        return (count) => check(valid && same(requests,
+          Array.from({ length: count }, () => ({ method: 'POST', path, body }))));
+      };
+      await inContext(phone, async (page) => {
+        const verifyRequests = watchRemovals(page);
+        report('foreign profile control login');
+        const [targetResponse] = await Promise.all([
+          page.waitForResponse(`${base}${ownerProfileTargetPath}`),
+          signIn(page, ownerProfileAccessReference, other, undefined, signInHeading),
+        ]);
+        report('foreign profile control refusal');
+        check(targetResponse.request().method() === 'GET' && targetResponse.status() === 403);
+        await expect(page.getByRole('heading', { name: 'Booking details unavailable', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: removeName, exact: true })).toHaveCount(0);
+        await expect(page.getByText(profileId, { exact: true })).toHaveCount(0);
+        verifyRequests(0);
+        await accessible(page);
+      });
+      await inContext(phone, async (page) => {
+        const verifyRequests = watchRemovals(page);
+        report('owner profile control login');
+        await signIn(page, ownerProfileAccessReference, owner, undefined, signInHeading);
+        await expect(page.getByRole('heading', { name: 'Manage booking details', exact: true })).toBeVisible();
+        const remove = page.getByRole('button', { name: removeName, exact: true });
+        await expect(remove).toBeEnabled();
+        await expect(remove).toHaveAccessibleDescription(/Unused permissions and approvals.*Existing bookings keep their current status/);
+        await expect(page.getByText(profileId, { exact: true })).toHaveCount(0);
+        verifyRequests(0);
+        await accessible(page);
+        await capture(page, 'profile-remove-phone');
+        report('owner profile remove');
+        await remove.focus();
+        await expect(remove).toBeFocused();
+        verifyRequests(0);
+        await page.keyboard.press('Enter');
+        report('owner profile remove uncertainty');
+        const unavailable = page.getByRole('heading', { name: 'Removal result unavailable', exact: true });
+        await expect(unavailable).toBeVisible();
+        await expect(unavailable).toBeFocused();
+        await expect(page.getByRole('heading', { name: 'Booking details removed', exact: true })).toHaveCount(0);
+        verifyRequests(1);
+        await accessible(page);
+        report('owner profile remove retry');
+        const retry = page.getByRole('button', { name: 'Retry removal', exact: true });
+        await retry.focus();
+        await expect(retry).toBeFocused();
+        await page.keyboard.press('Space');
+        report('owner profile remove acknowledgement');
+        const removed = page.getByRole('heading', { name: 'Booking details removed', exact: true });
+        await expect(removed).toBeVisible();
+        await expect(removed).toBeFocused();
+        await expect(page.getByRole('button', { name: removeName, exact: true })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Retry removal', exact: true })).toHaveCount(0);
+        await expect(page.getByText(profileId, { exact: true })).toHaveCount(0);
+        verifyRequests(2);
+        await accessible(page);
+        await capture(page, 'profile-removed-phone');
+      });
+    }),
     revokeActor: ({ actorId, expectedRevision }) => safe(async () => {
       const signInHeading = 'Sign in to manage agent access';
       const revokeName = 'Revoke this agent’s access';
@@ -309,6 +393,44 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         verifyRequests(2);
         await accessible(page);
         await capture(page, 'agent-revoked-phone');
+      });
+    }),
+    recoverRejectedSession: (input, invalidateOtherSessions) => safe(async () => {
+      const { reviewId, exactReview } = validate(input);
+      check(!signOutReview && typeof invalidateOtherSessions === 'function');
+      await inContext(phone, async (page) => {
+        const observed = observe(page, reviewId);
+        report('stale session initial login');
+        await signIn(page, reviewId, owner);
+        await pending(page, exactReview);
+        observed.assert([observed.read]);
+
+        // The isolated native subscriber signs out its other sessions at Auth.
+        // The browser keeps its original cached session without any injection.
+        report('stale session invalidate other sessions');
+        await invalidateOtherSessions();
+        report('stale session refused review');
+        const [refused] = await Promise.all([
+          page.waitForResponse((response) =>
+            response.url() === `${base}${observed.read.path}` && response.request().method() === 'GET'),
+          page.reload(),
+        ]);
+        check(refused.status() === 401);
+        await expect(page.getByRole('heading', { name: 'Sign in to review this request', exact: true })).toBeVisible();
+        await noPrivateDetails(page, exactReview);
+        await expect(page.getByRole('button', { name: 'Decline this request', exact: true })).toHaveCount(0);
+        observed.assert([observed.read, observed.read]);
+        await accessible(page);
+
+        report('stale session manual login');
+        await page.getByRole('button', { name: 'Sign in', exact: true }).focus();
+        await page.keyboard.press('Enter');
+        await submitCredentials(page, reviewId, owner);
+        report('stale session restored review');
+        await pending(page, exactReview);
+        observed.assert([observed.read, observed.read, observed.read]);
+        await accessible(page);
+        await capture(page, 'stale-session-recovered-phone');
       });
     }),
     inspectPending: (input) => safe(async () => {

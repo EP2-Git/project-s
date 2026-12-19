@@ -7,6 +7,7 @@ import { provePostgrestStatementTimeout } from './lib/postgrest-statement-timeou
 import { PROJECT_S_MCP_PROTOCOL_VERSION, startProjectSActorMcpClient } from './lib/project-s-mcp-client.mjs';
 import { startStepUpHttpProof } from './lib/step-up-http-proof.mjs';
 import { ownerAgentTargetPath } from '../tests/fixtures/live-step-up-review/revoke-target.mjs';
+import { ownerProfileTargetPath } from '../tests/fixtures/live-step-up-review/profile-target.mjs';
 
 // This proof owns only disposable, synthetic fixtures. It never enables an app route,
 // resets a stack, accepts a remote endpoint or prints credentials/PII/SQL errors.
@@ -97,6 +98,8 @@ async function main() {
   const { createStepUpReviewHandler } = await import('../supabase/functions/_shared/stepUpReviewHttp.ts');
   const { createStepUpActionHandler } = await import('../supabase/functions/_shared/stepUpActionHttp.ts');
   const { createActorCredentialRevokeHandler } = await import('../supabase/functions/_shared/actorCredentialRevokeHttp.ts');
+  const { createReviewedBookerProfileDeleteHandler } =
+    await import('../supabase/functions/_shared/reviewedBookerProfileDeleteHttp.ts');
   const { createDelegatedStepUpHandler } = await import('../supabase/functions/_shared/delegatedStepUpHttp.ts');
   const { createDelegatedBookingPrepareHandler, createDelegatedBookingCommitHandler,
     createDelegatedBookingReceiptHandler } =
@@ -105,7 +108,8 @@ async function main() {
     await import('../src/services/stepUpReviewClient.ts');
   const { readBoundedText } = await import('@project-s/contracts');
   const { PROJECT_S_V2_CONTRACT_MEDIA_TYPE, v2ActorRevokedResponseSchema, v2CreateBookingResponseSchema, v2DelegatedStepUpResponseSchema,
-    v2PrepareBookingResponseSchema, v2ProblemEnvelopeSchema } = await import('@project-s/contracts/v2');
+    v2BookerProfileDeletedResponseSchema, v2PrepareBookingResponseSchema, v2ProblemEnvelopeSchema } =
+    await import('@project-s/contracts/v2');
   const { ProjectSTransportError } = await import('@project-s/sdk');
   const { createProjectSActorClient, ProjectSActorApiError } = await import('@project-s/sdk/actor');
   const binding = { instanceId: randomUUID(), epoch: 1, audience: origin.origin };
@@ -130,6 +134,8 @@ async function main() {
   let ownerAgentTarget;
   let dropActorRevokeFor;
   let droppedActorRevokeResponses = 0;
+  let ownerProfileTarget;
+  let dropProfileDeleteFor;
   let httpAuthCalls = 0;
   let httpRpcCalls = 0;
   let httpPassed = 0;
@@ -294,30 +300,33 @@ async function main() {
     const readHandler = createStepUpReviewHandler(httpOptions);
     const actionHandler = createStepUpActionHandler(httpOptions);
     const actorRevokeHandler = createActorCredentialRevokeHandler(httpOptions);
+    const profileDeleteHandler = createReviewedBookerProfileDeleteHandler(httpOptions);
     const actorStepUpHandler = createDelegatedStepUpHandler({ binding, rpc });
     const actorPrepareHandler = createDelegatedBookingPrepareHandler({ binding, rpc });
     const actorCommitHandler = createDelegatedBookingCommitHandler({ binding, rpc });
     const actorReceiptHandler = createDelegatedBookingReceiptHandler({ binding, rpc });
-    const readOwnerAgentTarget = async (request) => {
+    const readOwnerTarget = async (request, selected) => {
       const headers = { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
       const denied = () => new Response(null, { status: 403, headers });
-      const target = ownerAgentTarget;
+      const target = selected();
       const origin = request.headers.get('origin');
       if (!target || request.method !== 'GET' || request.url.includes('?') ||
           (origin !== null && origin !== binding.audience)) return denied();
       try {
         const owner = await authenticatePrincipal({ authorization: request.headers.get('authorization'),
           requestId: randomUUID(), transport: 'http', binding, auth: server.auth });
-        if (owner.principalId !== target.principalId || ownerAgentTarget !== target) return denied();
-        return Response.json({ actorId: target.actorId, expectedRevision: target.expectedRevision }, { headers });
+        if (owner.principalId !== target.principalId || selected() !== target) return denied();
+        return Response.json(target.controlTarget, { headers });
       } catch { return denied(); }
     };
     httpProof = await startStepUpHttpProof({
       handler: (request) => {
         if (!configured) return new Response('Synthetic proof is not configured.', { status: 503 });
         const path = new URL(request.url).pathname;
-        if (path === ownerAgentTargetPath) return readOwnerAgentTarget(request);
+        if (path === ownerAgentTargetPath) return readOwnerTarget(request, () => ownerAgentTarget);
+        if (path === ownerProfileTargetPath) return readOwnerTarget(request, () => ownerProfileTarget);
         if (path.startsWith('/api/v2/authority/actors/')) return actorRevokeHandler(request);
+        if (path.startsWith('/api/v2/authority/booker-profiles/')) return profileDeleteHandler(request);
         if (path.startsWith('/api/v2/delegated/step-ups/')) return actorStepUpHandler(request);
         if (path === '/api/v2/delegated/bookings/prepare') return actorPrepareHandler(request);
         if (path === '/api/v2/delegated/bookings') return actorCommitHandler(request);
@@ -327,6 +336,11 @@ async function main() {
       },
       dropResponse: (request, response) => {
         const path = new URL(request.url).pathname;
+        if (dropProfileDeleteFor && request.method === 'POST' && response.status === 200 &&
+            path === `/api/v2/authority/booker-profiles/${dropProfileDeleteFor}/delete`) {
+          dropProfileDeleteFor = undefined;
+          return true;
+        }
         if (dropActorRevokeFor && request.method === 'POST' && response.status === 200 &&
             path === `/api/v2/authority/actors/${dropActorRevokeFor}/revoke`) {
           dropActorRevokeFor = undefined;
@@ -751,6 +765,28 @@ async function main() {
         origin: httpProof.origin, owner: a.account, other: b.account,
         onStage: (label) => { stage = `real browser ${label}`; },
       });
+      const beforeRecoveryAuth = httpAuthCalls;
+      const beforeRecoveryRpc = httpRpcCalls;
+      const ownerSessionCount = () => sql(`select count(*) from auth.sessions
+        where user_id=${literal(a.context.principalId)};`);
+      await browserProof.recoverRejectedSession({ reviewId, exactReview }, async () => {
+        check(ownerSessionCount() === '2');
+        const result = await a.browser.auth.signOut({ scope: 'others' });
+        check(!result.error && ownerSessionCount() === '1');
+        check((await reauthenticate(a)).principalId === a.context.principalId);
+      });
+      // One rejected browser read never reaches private SQL. The original
+      // native principal is still authenticated, and the fresh browser login
+      // restores the same request without another grant or authority event.
+      check(ownerSessionCount() === '2');
+      check(httpAuthCalls === beforeRecoveryAuth + 3 && httpRpcCalls === beforeRecoveryRpc + 2);
+      check(sql(`select count(*) from private.v2_step_up_grants where review_id=${literal(reviewId)};`) === '0');
+      check(sql(`select count(*) from private.v2_booking_receipts where step_up_review_id=${literal(reviewId)};`) === '0');
+      check(sql(`select count(*) from public.bookings where meeting_type_id=${literal(exactSummary.meetingTypeId)}
+        and start_time=${literal(exactSummary.startAt)}::timestamptz;`) === '0');
+      check(sql(`select event_sequence from private.v2_authority_principals
+        where instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)};`) === unchangedSequence);
+      browserPassed += 1;
       await browserProof.inspectPending({ reviewId, exactReview });
       // Navigation, authentication and review never approve a request.
       check(sql(`select count(*) from private.v2_step_up_grants where review_id=${literal(reviewId)};`) === '0');
@@ -1196,13 +1232,75 @@ async function main() {
       !JSON.stringify(consumedStatus).includes(bookingReviewId) && !JSON.stringify(missingStatus).includes(missingReviewId));
     record();
 
-    stage = 'own deletion and exact retry remove PII without a second event';
+    stage = 'profile deletion HTTP refuses other owners, agents and stale revisions';
+    const deleteProfileOverHttp = async (profileId, authorization, status, expectedRevision = 1) => {
+      const signal = AbortSignal.timeout(10_000);
+      const response = await fetch(`${httpProof.origin}/api/v2/authority/booker-profiles/${profileId}/delete`, {
+        method: 'POST', credentials: 'omit', redirect: 'error', signal,
+        headers: { authorization, origin: httpProof.origin, 'content-type': PROJECT_S_V2_CONTRACT_MEDIA_TYPE },
+        body: JSON.stringify({ expectedRevision }),
+      });
+      check(response.status === status);
+      const wire = await readActorResponse(response, authorization.slice('Bearer '.length), signal);
+      if (response.ok) return v2BookerProfileDeletedResponseSchema.parse(JSON.parse(wire)).data;
+      check(!wire.includes(profileId));
+      const { error } = v2ProblemEnvelopeSchema.parse(JSON.parse(wire));
+      check(error.status === status);
+      return withoutRequestId(error);
+    };
+    const foreignProfile = await deleteProfileOverHttp(created.profileId, b.authorization, 403);
+    const absentProfile = await deleteProfileOverHttp(randomUUID(), b.authorization, 403);
+    check(foreignProfile.code === 'FORBIDDEN' && JSON.stringify(foreignProfile) === JSON.stringify(absentProfile));
+    const beforeAgentDeleteRpc = httpRpcCalls;
+    const deniedAgentDelete = await deleteProfileOverHttp(created.profileId, `Bearer ${registered.credential}`, 401);
+    check(deniedAgentDelete.code === 'AUTHENTICATION_REQUIRED' && httpRpcCalls === beforeAgentDeleteRpc);
+    const staleProfile = await deleteProfileOverHttp(created.profileId, a.authorization, 409, 2);
+    check(staleProfile.code === 'VERSION_CONFLICT');
+    check(sql(`select count(*) from private.v2_booker_profiles where profile_id=${literal(created.profileId)}
+      and state='active' and name is not null and email is not null and guest_time_zone is not null;`) === '1');
+    httpRecord();
+
+    if (browserProof) {
+      stage = 'signed-in owner removes the selected booking details using the browser';
+      const controlTarget = { profileId: created.profileId, expectedRevision: created.revision };
+      ownerProfileTarget = { principalId: a.context.principalId, controlTarget };
+      dropProfileDeleteFor = created.profileId;
+      const beforeBrowserDeleteAuth = httpAuthCalls;
+      const beforeBrowserDeleteRpc = httpRpcCalls;
+      try {
+        // Check the redacted empty response using native HTTP. Chromium may
+        // discard its body before Playwright can read it.
+        const denied = await fetch(`${httpProof.origin}${ownerProfileTargetPath}`, {
+          credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10_000),
+          headers: { authorization: b.authorization },
+        });
+        check(denied.status === 403 && denied.headers.get('cache-control') === 'no-store' &&
+          await denied.text() === '');
+        await browserProof.removeProfile(controlTarget);
+        check(dropProfileDeleteFor === undefined &&
+          httpAuthCalls === beforeBrowserDeleteAuth + 2 && httpRpcCalls === beforeBrowserDeleteRpc + 2);
+        browserPassed += 1;
+      } finally {
+        ownerProfileTarget = undefined;
+        dropProfileDeleteFor = undefined;
+      }
+    }
+
+    stage = 'own profile deletion over real HTTP and exact retry remove PII with one event';
+    const beforeDeleteAuth = httpAuthCalls;
+    const beforeDeleteRpc = httpRpcCalls;
+    const httpDeleted = await deleteProfileOverHttp(created.profileId, a.authorization, 200);
+    const httpDeleteRetry = await deleteProfileOverHttp(created.profileId, a.authorization, 200);
+    check(httpAuthCalls === beforeDeleteAuth + 2 && httpRpcCalls === beforeDeleteRpc + 2);
+    check(httpDeleted.profileId === created.profileId && httpDeleted.state === 'deleted' &&
+      JSON.stringify(httpDeleted) === JSON.stringify(httpDeleteRetry));
+    httpRecord();
     const deleted = await deleteReviewedBookerProfile({ context: await reauthenticate(a),
       profileId: created.profileId, input: { expectedRevision: 1 }, binding, rpc });
     const retry = await deleteReviewedBookerProfile({ context: await reauthenticate(a),
       profileId: created.profileId, input: { expectedRevision: 1 }, binding, rpc });
     check(deleted.profileId === created.profileId && deleted.state === 'deleted' &&
-      JSON.stringify(deleted) === JSON.stringify(retry));
+      JSON.stringify(deleted) === JSON.stringify(retry) && JSON.stringify(deleted) === JSON.stringify(httpDeleted));
     check(sql(`select count(*) from private.v2_booker_profiles where profile_id=${literal(created.profileId)}
       and state='deleted' and name is null and email is null and guest_time_zone is null and deleted_at is not null;`) === '1');
     check(sql(`select count(*) from private.v2_authority_events where instance_id=${literal(binding.instanceId)}
@@ -1258,6 +1356,9 @@ async function main() {
       and state='invalidated' and summary is null;`) === '1');
     check(sql(`select count(*) from private.v2_step_up_preparations where instance_id=${literal(binding.instanceId)}
       and epoch=1 and principal_id=${literal(a.context.principalId)} and summary is not null;`) === '0');
+    check(sql(`select count(*) from public.bookings where user_id=${literal(b.context.principalId)}
+      and meeting_type_id=${literal(meeting.data.id)} and start_time=${literal(slots[2].startAt)}::timestamptz
+      and status='confirmed';`) === '1');
     check(sql(`select count(*) from (
       select to_jsonb(g) as payload from private.v2_step_up_grants g where instance_id=${literal(binding.instanceId)} and epoch=1
       union all select to_jsonb(s) from private.v2_step_up_preparations s where instance_id=${literal(binding.instanceId)} and epoch=1
@@ -1295,7 +1396,8 @@ async function main() {
     const beforeRevokeAuth = httpAuthCalls;
     const beforeRevokeRpc = httpRpcCalls;
     if (browserProof) {
-      ownerAgentTarget = { principalId: a.context.principalId, actorId: registered.actorId, expectedRevision: registered.revision };
+      ownerAgentTarget = { principalId: a.context.principalId,
+        controlTarget: { actorId: registered.actorId, expectedRevision: registered.revision } };
       dropActorRevokeFor = registered.actorId;
       try {
         // Chromium's DevTools does not always retain an empty denial body.
@@ -1437,7 +1539,7 @@ async function main() {
     }
   }
   check(!failed);
-  if (browserRequested) check(browserPassed === 4 && browserSignedOut);
+  if (browserRequested) check(browserPassed === 6 && browserSignedOut);
   console.log(`Reviewed profiles, mandate controls, delegated preparations and exact step-up commit: ${passed} live Auth/RPC checks passed; synthetic fixtures removed; application routes remain disabled.`);
   console.log(`Step-up client to loopback HTTP, real Auth and SQL: ${httpPassed} integration checks passed; listener closed; no application route enabled.`);
   if (browserRequested) {

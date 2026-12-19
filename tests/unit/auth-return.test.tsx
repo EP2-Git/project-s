@@ -11,6 +11,7 @@ import { PrivateRoute } from '@/App';
 
 const auth = vi.hoisted(() => ({
   getSession: vi.fn(),
+  getUser: vi.fn(),
   signInWithPassword: vi.fn(),
   resend: vi.fn(),
   unsubscribe: vi.fn(),
@@ -24,6 +25,7 @@ vi.mock('@/lib/supabaseClient', () => ({
   supabase: {
     auth: {
       getSession: auth.getSession,
+      getUser: auth.getUser,
       signInWithPassword: auth.signInWithPassword,
       resend: auth.resend,
       onAuthStateChange: (listener: NonNullable<typeof auth.listener>) => {
@@ -45,7 +47,8 @@ const searchFor = (destination: string) => `?returnTo=${encodeURIComponent(desti
 const loginFor = (destination: string) => `/login${searchFor(destination)}`;
 const originalBrowserPath = window.location.pathname + window.location.search + window.location.hash;
 const session = {
-  user: { id: '11111111-1111-4111-8111-111111111111' },
+  access_token: 'synthetic-cached-account-token',
+  user: { id: '11111111-1111-4111-8111-111111111111', is_anonymous: false },
 } as Session;
 
 beforeEach(() => {
@@ -53,6 +56,7 @@ beforeEach(() => {
   auth.listener = null;
   auth.listeners = [];
   auth.getSession.mockResolvedValue({ data: { session: null }, error: null });
+  auth.getUser.mockReset().mockResolvedValue({ data: { user: session.user }, error: null });
   auth.signInWithPassword.mockResolvedValue({ data: { session }, error: null });
   auth.resend.mockResolvedValue({ data: {}, error: null });
 });
@@ -127,7 +131,7 @@ const LocationProbe = () => {
   return <div data-testid="location">{location.pathname + location.search + location.hash}</div>;
 };
 
-const drawAuth = (entry: string, state?: { email: string }) => render(
+const drawAuth = (entry: string, state?: unknown) => render(
   <MemoryRouter initialEntries={[{ pathname: entry.split('?')[0], search: entry.includes('?') ? `?${entry.split('?').slice(1).join('?')}` : '', state }]}>
     <LocationProbe />
     <Routes>
@@ -158,6 +162,7 @@ describe('login and verification return journey', () => {
     await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(destination));
     expect(screen.queryByRole('heading', { name: 'Dashboard destination' })).not.toBeInTheDocument();
     expect(auth.signInWithPassword).not.toHaveBeenCalled();
+    expect(auth.getUser).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -333,6 +338,7 @@ const AuthNavigationControls = ({ path }: { path: '/login' | '/signup' }) => {
   const navigate = useNavigate();
   return <>
     <button onClick={() => navigate(`${path}${searchFor('/profile-settings')}`)}>Choose profile destination</button>
+    <button onClick={() => navigate(`${path}${searchFor(reviewDestination)}`, { state: { requireFreshSignIn: true } })}>Request fresh approval sign-in</button>
     <button onClick={() => navigate('/away')}>Leave authentication</button>
   </>;
 };
@@ -350,6 +356,103 @@ const drawSessionRace = (path: '/login' | '/signup') => render(
     </Routes>
   </MemoryRouter>,
 );
+
+describe('cached approval return recovery', () => {
+  it('keeps explicit recovery on the manual form despite a cached session and preserves the exact review', async () => {
+    auth.getSession.mockResolvedValue({ data: { session }, error: null });
+    drawAuth(loginFor(reviewDestination), { requireFreshSignIn: true });
+    await act(async () => { await Promise.resolve(); });
+    expect(auth.getSession).not.toHaveBeenCalled();
+    expect(auth.getUser).not.toHaveBeenCalled();
+    expect(screen.getByTestId('location').textContent).toBe(loginFor(reviewDestination));
+    expect(screen.getByRole('button', { name: 'Log in', exact: true })).toBeEnabled();
+    expect(auth.signInWithPassword).not.toHaveBeenCalled();
+    expect(auth.error).not.toHaveBeenCalled();
+    submitLogin();
+    await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(reviewDestination));
+    expect(auth.signInWithPassword).toHaveBeenCalledOnce();
+    expect(auth.success).not.toHaveBeenCalled();
+  });
+
+  it('ignores malformed recovery state and recovery requests for unrelated or rejected destinations', async () => {
+    auth.getSession.mockResolvedValue({ data: { session }, error: null });
+    const cases = [
+      { entry: loginFor(reviewDestination), state: true, expected: reviewDestination },
+      { entry: loginFor(reviewDestination), state: { requireFreshSignIn: 'true' }, expected: reviewDestination },
+      { entry: loginFor(reviewDestination), state: { requireFreshSignIn: 1 }, expected: reviewDestination },
+      { entry: loginFor(reviewDestination), state: { requireFreshSignIn: false }, expected: reviewDestination },
+      { entry: '/login', state: { requireFreshSignIn: true }, expected: '/dashboard' },
+      { entry: loginFor('/profile-settings'), state: { requireFreshSignIn: true }, expected: '/profile-settings' },
+      { entry: loginFor('https://foreign.example.invalid'), state: { requireFreshSignIn: true }, expected: '/dashboard' },
+      { entry: loginFor('/authority/review#review=invalid'), state: { requireFreshSignIn: true }, expected: '/dashboard' },
+    ];
+    for (const { entry, state, expected } of cases) {
+      const view = drawAuth(entry, state);
+      await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(expected));
+      view.unmount();
+    }
+    expect(auth.getSession).toHaveBeenCalledTimes(cases.length);
+    expect(auth.getUser).not.toHaveBeenCalled();
+  });
+
+  it.each(['returned', 'thrown'])('handles a %s session error before any approval verification', async (mode) => {
+    if (mode === 'returned') auth.getSession.mockResolvedValueOnce({ data: { session }, error: new Error('private session failure') });
+    else auth.getSession.mockRejectedValueOnce(new Error('private session outage'));
+    drawAuth(loginFor(reviewDestination));
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByTestId('location').textContent).toBe(loginFor(reviewDestination));
+    expect(screen.getByRole('button', { name: 'Log in', exact: true })).toBeEnabled();
+    expect(auth.getUser).not.toHaveBeenCalled();
+    expect(auth.error).not.toHaveBeenCalled();
+  });
+
+  it('ignores an older cached read when navigation explicitly requests fresh approval sign-in', async () => {
+    const old = pendingSession();
+    auth.getSession.mockReturnValueOnce(old.promise);
+    drawSessionRace('/login');
+    await waitFor(() => expect(auth.getSession).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole('button', { name: 'Request fresh approval sign-in' }));
+    await act(async () => old.resolve({ data: { session }, error: null }));
+    expect(screen.getByTestId('location').textContent).toBe(loginFor(reviewDestination));
+    expect(screen.getByRole('button', { name: 'Log in', exact: true })).toBeEnabled();
+    expect(auth.getSession).toHaveBeenCalledOnce();
+    expect(auth.getUser).not.toHaveBeenCalled();
+    submitLogin();
+    await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(reviewDestination));
+  });
+
+  it('lets explicit manual sign-in own the result while the old cached read is delayed', async () => {
+    const cached = pendingSession();
+    const manual = pendingSession();
+    auth.getSession.mockReturnValueOnce(cached.promise);
+    auth.signInWithPassword.mockReturnValueOnce(manual.promise);
+    drawAuth(loginFor(reviewDestination));
+    await waitFor(() => expect(auth.getSession).toHaveBeenCalledOnce());
+    submitLogin();
+    expect(screen.getByRole('button', { name: 'Logging in...', exact: true })).toBeDisabled();
+    await act(async () => cached.resolve({ data: { session }, error: null }));
+    expect(screen.getByTestId('location').textContent).toBe(loginFor(reviewDestination));
+    expect(auth.getUser).not.toHaveBeenCalled();
+    await act(async () => manual.resolve({ data: { session }, error: null }));
+    expect(screen.getByTestId('location').textContent).toBe(reviewDestination);
+    expect(auth.signInWithPassword).toHaveBeenCalledOnce();
+  });
+
+  it('does not revive the cached redirect after a newer manual sign-in has failed', async () => {
+    const cached = pendingSession();
+    auth.getSession.mockReturnValueOnce(cached.promise);
+    auth.signInWithPassword.mockResolvedValueOnce({ data: { session: null }, error: new Error('Invalid credentials') });
+    drawAuth(loginFor(reviewDestination));
+    await waitFor(() => expect(auth.getSession).toHaveBeenCalledOnce());
+    submitLogin();
+    await waitFor(() => expect(auth.error).toHaveBeenCalledOnce());
+    await act(async () => cached.resolve({ data: { session }, error: null }));
+    expect(screen.getByTestId('location').textContent).toBe(loginFor(reviewDestination));
+    expect(screen.getByRole('button', { name: 'Log in', exact: true })).toBeEnabled();
+    expect(auth.success).not.toHaveBeenCalled();
+    expect(auth.getUser).not.toHaveBeenCalled();
+  });
+});
 
 describe('pending session reads cannot navigate with stale destinations', () => {
   it.each(['/login', '/signup'] as const)('ignores an older getSession response after the return URL changes at %s', async (path) => {
