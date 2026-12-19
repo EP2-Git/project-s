@@ -1,13 +1,14 @@
 # Self-serve local approval demo
 
-- **Proposed. Explicit maintainer enablement review required.**
+- **Accepted for implementation on 2026-12-18. Enablement requires evidence.**
 - Date: 2026-12-12
 - Tracks: [#17](https://github.com/EP2-Git/project-s/issues/17)
+- Decision: [ADR 0007](../adr/0007-local-synthetic-approval-demo.md)
 - Builds on [ADR 0003](../adr/0003-authority-provider-bounded-mandates.md),
   [ADR 0004](../adr/0004-bounded-mandate-implementation.md) and the
   [connected step-up proof](../live-step-up-http-proof.md).
 
-## Decision requested
+## Original decision requested
 
 May a developer deliberately start a separate, loopback-only demo that keeps
 the current synthetic booking proof open long enough for a person to use the
@@ -19,9 +20,11 @@ Approve that scope only if the existing neutral unavailable screen is acceptable
 for a reopened or expired link in this labeled demo. The setup explains that it
 uses one local demo agent. An agent's name from its registration and a verified
 status on reopening require the separate [approval UX decision in PR #82](https://github.com/EP2-Git/project-s/pull/82).
-If those are needed for the first evaluation, finish and verify #82 before
-enabling the demo. This review does not decide [PR #98](https://github.com/EP2-Git/project-s/pull/98)
-or change where a database deadline is applied.
+The lead maintainer accepted the first version described here, including its
+neutral unavailable screen. The registered requester name and verified
+reopening status remain separate decisions in #82. This review does not decide
+[PR #98](https://github.com/EP2-Git/project-s/pull/98) or change where a database
+deadline is applied.
 
 ## What a first-time evaluator would do
 

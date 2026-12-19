@@ -90,8 +90,9 @@ local data while evaluating it.
   belong.
 - [Public roadmap](../ROADMAP.md) — current outcome milestones and accepted work.
 - [ADR process](adr/README.md) — when a durable technical decision is required.
-- [Self-serve local approval demo proposal](rfcs/local-synthetic-approval-demo.md) —
-  a pending decision on opening the disposable approval proof to manual use.
+- [Self-serve local approval demo](rfcs/local-synthetic-approval-demo.md) —
+  the accepted scope and evidence required to open the disposable proof to manual use.
+  See [ADR 0007](adr/0007-local-synthetic-approval-demo.md).
 - [Testing](testing.md) — the evidence expected for different kinds of changes.
 - [Open issues](https://github.com/EP2-Git/project-s/issues) and
   [Discussions](https://github.com/EP2-Git/project-s/discussions) — actionable

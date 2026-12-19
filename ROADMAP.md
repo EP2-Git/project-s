@@ -105,6 +105,14 @@ recovery through the same disposable HTTP listener. The proof recovers a lost
 commit response and refuses a slot taken after approval.
 The normal application and agent routes remain gated.
 
+The primary delivery milestone for this phase is now the
+[self-serve local approval demo](docs/rfcs/local-synthetic-approval-demo.md),
+accepted on 2026-12-18 in [ADR 0007](docs/adr/0007-local-synthetic-approval-demo.md).
+The goal is a repeatable, separately started walkthrough a developer can use
+without private coaching, from disposable setup and bounded authority through
+approval, confirmed booking, receipt and verified teardown. Implementation
+and the full verification requirements remain open.
+
 ## Later — 0.3.0-prealpha: Bilateral agent proof
 
 **Goal:** independently authorized guest-side and host-side agents coordinate one
