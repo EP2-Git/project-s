@@ -57,13 +57,13 @@ const fingerprint = (entries) => {
   return digest.digest('hex');
 };
 
-function setup({ root = process.cwd(), env = process.env, run = runDefault, probe = portAvailable } = {}) {
+function setup({ root = process.cwd(), env = process.env, run = runDefault, probe = portAvailable } = {}, approval = false) {
   root = resolve(root);
   ownedPath(root, root);
-  const workdir = resolve(root, '.cache/local-demo-stack');
+  const workdir = resolve(root, approval ? '.cache/local-approval-demo-stack' : '.cache/local-demo-stack');
   const markerPath = resolve(workdir, 'marker.json');
-  const publicPath = resolve(root, '.env.local');
-  const projectId = `project-s-demo-${hash(root).slice(0, 12)}`;
+  const publicPath = resolve(approval ? workdir : root, '.env.local');
+  const projectId = `${approval ? 'project-s-approval-demo' : 'project-s-demo'}-${hash(root).slice(0, 12)}`;
   const containerName = `supabase_db_${projectId}`;
   const networkName = `${projectId}-loopback`;
   for (const path of [workdir, markerPath, publicPath, resolve(root, 'supabase/functions/.env'), resolve(workdir, 'supabase/functions/.env')]) ownedPath(root, path);
@@ -96,8 +96,12 @@ function setup({ root = process.cwd(), env = process.env, run = runDefault, prob
   const cli = (args, options) => invoke(process.execPath,
     [resolve(root, 'node_modules/supabase/dist/supabase.js'), '--workdir', workdir, '--network-id', networkName, ...args], options);
   const containers = () => invoke('docker', ['ps', '-a', '--format', '{{json .}}']).split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+  const projectContainers = () => invoke('docker', ['ps', '-a', '--filter', `label=com.supabase.cli.project=${projectId}`,
+    '--format', '{{.Names}}']).split(/\r?\n/).filter(Boolean);
   const volumes = () => invoke('docker', ['volume', 'ls', '--format', '{{.Name}}']).split(/\r?\n/).filter(Boolean);
   const networkNames = () => invoke('docker', ['network', 'ls', '--format', '{{.Name}}']).split(/\r?\n/).filter(Boolean);
+  const projectNetworks = () => invoke('docker', ['network', 'ls', '--filter', `label=com.supabase.cli.project=${projectId}`,
+    '--format', '{{.Name}}']).split(/\r?\n/).filter(Boolean);
   const inspectNetwork = (expectedId) => {
     const item = JSON.parse(invoke('docker', ['network', 'inspect', '--format', '{{json .}}', networkName]));
     if (!/^[a-f0-9]{64}$/.test(item.Id) || (expectedId && item.Id !== expectedId)
@@ -128,8 +132,32 @@ function setup({ root = process.cwd(), env = process.env, run = runDefault, prob
       }
     }
   };
+  const assertApprovalOwnership = (marker) => {
+    // The locked CLI may prune project-labelled networks on stop. A custom
+    // network can be unlabelled; any labelled network must be this verified one.
+    const labelledNetworks = projectNetworks();
+    if (labelledNetworks.length > 1 || labelledNetworks.some((name) => name !== networkName)) fail('approval network inventory');
+    const owned = containers().filter((entry) => {
+      if (typeof entry.Names !== 'string') fail('approval project inventory');
+      return entry.Names.endsWith(`_${projectId}`);
+    }).map((entry) => entry.Names).sort();
+    const labelled = projectContainers().sort();
+    if (!owned.length || new Set(labelled).size !== labelled.length || JSON.stringify(owned) !== JSON.stringify(labelled)) {
+      fail('approval project inventory');
+    }
+    for (const name of owned) {
+      const item = JSON.parse(invoke('docker', ['inspect', '--format', '{{json .}}', name]));
+      if (!/^[a-f0-9]{64}$/.test(item.Id) || item.Name !== `/${name}`
+        || item.Config?.Labels?.['com.supabase.cli.project'] !== projectId
+        || !samePath(item.Config?.Labels?.['com.supabase.cli.workdir'] ?? '', workdir)
+        || Object.keys(item.NetworkSettings?.Networks ?? {}).join(',') !== networkName
+        || item.NetworkSettings?.Networks?.[networkName]?.NetworkID !== marker.networkId
+        || (name === containerName && item.Id !== marker.databaseContainerId)) fail('approval project ownership');
+    }
+  };
   const context = (marker) => {
     assertNetworkBindings(marker);
+    if (approval) assertApprovalOwnership(marker);
     const values = parseEnv(cli(['status', '-o', 'env']));
     if (values.API_URL !== 'http://127.0.0.1:54321' || !values.ANON_KEY || /[\r\n]/.test(values.ANON_KEY)) fail('local API status');
     const publicValues = parseEnv(readFileSync(publicPath, 'utf8'));
@@ -137,7 +165,7 @@ function setup({ root = process.cwd(), env = process.env, run = runDefault, prob
       || publicValues.VITE_SUPABASE_URL !== values.API_URL || publicValues.VITE_SUPABASE_PUBLISHABLE_KEY !== values.ANON_KEY
       || environmentProblems(publicValues).length) fail('browser configuration');
     return { root, workdir, projectId, containerName, dbId: marker.databaseContainerId, networkId: marker.networkId, sourceDigest,
-      apiUrl: values.API_URL, anonKey: values.ANON_KEY };
+      apiUrl: values.API_URL, anonKey: values.ANON_KEY, ...(approval ? { publicEnvPath: publicPath } : {}) };
   };
   const readMarker = () => {
     if (!existsSync(markerPath)) fail('missing ownership marker');
@@ -154,7 +182,8 @@ function setup({ root = process.cwd(), env = process.env, run = runDefault, prob
     return marker;
   };
   return { root, workdir, markerPath, publicPath, projectId, containerName, networkName, source, sourceDigest, invoke, cli,
-    containers, volumes, networkNames, inspectNetwork, inspectDb, inspectDbDetails, assertNetworkBindings, context, readMarker, probe };
+    containers, projectContainers, volumes, networkNames, projectNetworks, inspectNetwork, inspectDb, inspectDbDetails,
+    assertNetworkBindings, assertApprovalOwnership, context, readMarker, probe };
 }
 
 export async function assertLocalDemoStack(options = {}) {
@@ -168,19 +197,21 @@ export async function assertLocalDemoStack(options = {}) {
   }
 }
 
-export async function prepareLocalDemoStack({ log = console.log, lock = acquireBootstrapLock, ...options } = {}) {
+async function prepareDemoStack({ log = console.log, lock = acquireBootstrapLock, ...options } = {}, approval = false) {
   const release = lock();
   try {
-    const state = setup(options);
+    const state = setup(options, approval);
     const { root, workdir, markerPath, publicPath, projectId, source, sourceDigest } = state;
     if (existsSync(workdir)) {
+      if (approval) fail('existing approval state');
       const marker = state.readMarker();
       log('Reusing the verified demo database without resetting data or regenerating secrets.');
       return state.context(marker);
     }
-    if (existsSync(publicPath) || existsSync(resolve(root, 'supabase/functions/.env'))) fail('existing generated environment');
+    if (!approval && (existsSync(publicPath) || existsSync(resolve(root, 'supabase/functions/.env')))) fail('existing generated environment');
     if (state.containers().some((entry) => typeof entry.Names !== 'string' || entry.Names.endsWith(`_${projectId}`))
-      || state.volumes().some((name) => name.endsWith(`_${projectId}`)) || state.networkNames().includes(state.networkName)) fail('existing demo data');
+      || state.volumes().some((name) => name.endsWith(`_${projectId}`)) || state.networkNames().includes(state.networkName)
+      || (approval && (state.projectContainers().length || state.projectNetworks().length))) fail(approval ? 'existing approval resources' : 'existing demo data');
     for (const port of [...configuredPorts(readFileSync(resolve(root, 'supabase/config.toml'), 'utf8')), 4173]) {
       if (!await state.probe(port)) fail('occupied local port');
     }
@@ -205,6 +236,10 @@ export async function prepareLocalDemoStack({ log = console.log, lock = acquireB
     marker.databaseContainerId = freshDatabase.id;
     marker.phase = 'initializing'; save();
     if (fingerprint(files(workdir)) !== sourceDigest || state.inspectDb() !== marker.databaseContainerId) fail('new database ownership');
+    if (approval) {
+      state.assertNetworkBindings(marker);
+      state.assertApprovalOwnership(marker);
+    }
     log('Applying migrations only to the newly created, verified demo database.');
     state.cli(['db', 'reset', '--local'], { timeout: 600_000 });
     const initializedDatabase = state.inspectDbDetails();
@@ -216,13 +251,59 @@ export async function prepareLocalDemoStack({ log = console.log, lock = acquireB
     state.invoke(process.execPath, [resolve(root, 'scripts/wait-for-local-db.mjs')], { cwd: workdir, timeout: 90_000 });
     const values = parseEnv(state.cli(['status', '-o', 'env']));
     if (values.API_URL !== 'http://127.0.0.1:54321' || !values.ANON_KEY || /[\r\n]/.test(values.ANON_KEY)) fail('local API status');
-    const publicText = `# Generated for this owned local demo stack.\nVITE_SUPABASE_URL=${values.API_URL}\nVITE_SUPABASE_PUBLISHABLE_KEY=${values.ANON_KEY}\n`;
+    const publicText = `# Generated for this owned local ${approval ? 'approval ' : ''}demo stack.\nVITE_SUPABASE_URL=${values.API_URL}\nVITE_SUPABASE_PUBLISHABLE_KEY=${values.ANON_KEY}\n`;
     if (environmentProblems(parseEnv(publicText)).length) fail('public API credential');
     writeFileSync(publicPath, publicText, { flag: 'wx', mode: 0o600 });
     marker.publicEnvDigest = hash(readFileSync(publicPath));
     marker.edgeEnvDigest = hash(readFileSync(resolve(workdir, 'supabase/functions/.env')));
+    if (approval) {
+      state.assertNetworkBindings(marker);
+      state.assertApprovalOwnership(marker);
+    }
     marker.phase = 'ready'; save();
     return state.context(state.readMarker());
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Local demo stack refused at:')) throw error;
+    fail('configuration or command');
+  } finally { release(); }
+}
+
+export async function prepareLocalDemoStack(options = {}) {
+  return prepareDemoStack(options);
+}
+
+/** Fresh-only foundation; this neither configures authority nor serves a route. */
+export async function prepareLocalApprovalDemoStack(options = {}) {
+  return prepareDemoStack(options, true);
+}
+
+export async function assertLocalApprovalDemoStack(options = {}) {
+  try {
+    const state = setup(options, true);
+    return state.context(state.readMarker());
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Local demo stack refused at:')) throw error;
+    fail('configuration or command');
+  }
+}
+
+/**
+ * Internal stack stop after the caller has closed admission and drained its
+ * work. Retains staging, volumes and marker; it is not account/data disposal.
+ */
+export async function stopLocalApprovalDemoStack({ lock = acquireBootstrapLock, ...options } = {}) {
+  const release = lock();
+  try {
+    const state = setup(options, true);
+    const marker = state.readMarker();
+    state.context(marker);
+    state.cli(['stop', '--project-id', state.projectId], { timeout: 600_000 });
+    if (state.projectContainers().length || state.containers().some((entry) => typeof entry.Names !== 'string'
+      || entry.Names.endsWith(`_${state.projectId}`))) fail('approval stop verification');
+    if (!state.volumes().includes(`supabase_db_${state.projectId}`)) fail('approval stop retained volume');
+    ownedPath(state.root, state.markerPath);
+    writeFileSync(state.markerPath, `${JSON.stringify({ ...marker, phase: 'stopped' })}\n`, { mode: 0o600 });
+    return { projectId: state.projectId, state: 'stopped', dataRetained: true };
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('Local demo stack refused at:')) throw error;
     fail('configuration or command');

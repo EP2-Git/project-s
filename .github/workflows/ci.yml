@@ -216,6 +216,9 @@ jobs:
           if (result.error || result.status !== 0) process.exitCode = 1;
           NODE
 
+      - name: Prove fresh isolated approval stack and scoped stop
+        run: node scripts/check-local-approval-demo-stack.mjs
+
   e2e:
     name: Browser and accessibility
     needs: [quality, database]

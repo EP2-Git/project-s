@@ -113,6 +113,12 @@ without private coaching, from disposable setup and bounded authority through
 approval, confirmed booking, receipt and verified teardown. Implementation
 and the full verification requirements remain open.
 
+The internal approval stack provisioner uses a fresh, separate local project,
+loopback-only ports and staged configuration. Its CI probe checks empty
+authority tables, Auth readiness, refusal to reuse the stack, scoped shutdown
+and preservation of the existing signup-to-deletion demo. The interactive
+launcher, fixture lifecycle and full walkthrough verification are still required.
+
 ## Later — 0.3.0-prealpha: Bilateral agent proof
 
 **Goal:** independently authorized guest-side and host-side agents coordinate one
