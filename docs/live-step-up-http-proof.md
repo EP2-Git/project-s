@@ -17,6 +17,19 @@ an empty authority instance. It never resets an existing database. Do not point
 it at customer data or treat an unavailable Docker engine as integration proof.
 CI runs it in the existing disposable database job.
 
+Under [ADR 0007](adr/0007-local-synthetic-approval-demo.md), the repeatable
+local-demo CI job also runs the connected proof against a freshly provisioned
+separate approval stack after the signup-to-deletion stack has stopped. The
+internal backend admission checks the owned database container, required
+schema, empty authority state, local Auth and staged credentials before issuing
+trusted fixture operations. The proof refuses admission while its instance
+exists, then verifies account removal and refusal of old owner and actor
+credentials after quiescent cleanup. The parent checks the empty authority
+state and unchanged unrelated seeded records before scoped shutdown. The
+additional proof is CI-only and preserves the owned stack for diagnosis if
+the child fails, cleanup is uncertain or the preservation check fails. The
+manual approval launcher and its repeatability gates remain open.
+
 The suite also checks statement-timeout behavior in the owned PostgREST
 runtime. Two short-lived read-only functions run the same fixed wait. The
 direct SQL and unconfigured RPC controls must finish. The function carrying

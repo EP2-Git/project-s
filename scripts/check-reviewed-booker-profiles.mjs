@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createClient } from '@supabase/supabase-js';
 import { collectDoctor, parseEnv } from './lib/local-setup.mjs';
+import { admitLocalApprovalDemoBackend, assertSyntheticAuthoritySchema } from './lib/local-demo-stack.mjs';
 import { provePostgrestStatementTimeout } from './lib/postgrest-statement-timeout-proof.mjs';
 import { PROJECT_S_MCP_PROTOCOL_VERSION, startProjectSActorMcpClient } from './lib/project-s-mcp-client.mjs';
 import { startStepUpHttpProof } from './lib/step-up-http-proof.mjs';
@@ -37,10 +38,7 @@ const waitForPermission = async (notBefore) => {
   check(performance.now() - started < 10_000);
 };
 
-async function main() {
-  check(process.env.PROJECT_S_DISPOSABLE_AUTHORITY_TEST === '1');
-  const browserRequested = process.argv.length === 3 && process.argv[2] === '--browser';
-  check(process.argv.length === 2 || browserRequested);
+async function standardProofBackend() {
   stage = 'owned local stack doctor';
   const doctor = await collectDoctor();
   if (!doctor.ok) {
@@ -83,6 +81,31 @@ async function main() {
   });
   const server = client(values.SERVICE_ROLE_KEY);
   const rpc = (name, args) => server.rpc(name, args);
+  const readVersions = () => {
+    const rest = spawnSync('docker', [
+      'inspect', '--format', '{{.Config.Image}} {{.Image}}', 'supabase_rest_project-s-local',
+    ], { encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 4_096 });
+    check(!rest.error && rest.status === 0);
+    return { restImage: rest.stdout.trim(), databaseVersion: sql('show server_version_num;') };
+  };
+  return { context: { apiUrl: origin.origin, anonKey: values.ANON_KEY }, sql, rpc, auth: server.auth,
+    createPublicClient: () => client(values.ANON_KEY), readVersions };
+}
+
+async function main() {
+  check(process.env.PROJECT_S_DISPOSABLE_AUTHORITY_TEST === '1');
+  const args = process.argv.slice(2);
+  const approvalStack = args[0] === '--approval-demo-stack';
+  // The additional invocation is an automated CI proof on the separate stack.
+  // The evaluator launcher remains a distinct reviewed implementation.
+  if (approvalStack) check(process.env.CI === 'true' && args.length === 2 && args[1] === '--browser');
+  else check(args.length === 0 || (args.length === 1 && args[0] === '--browser'));
+  const browserRequested = args.includes('--browser');
+  stage = 'verified fresh approval backend admission';
+  const backend = approvalStack ? await admitLocalApprovalDemoBackend() : await standardProofBackend();
+  const { context, sql, rpc, auth, createPublicClient } = backend;
+  const origin = new URL(context.apiUrl);
+  const anonKey = context.anonKey;
   const {
     authenticatePrincipal, authenticateActor, createActorCredential, registerActorCredential,
   } = await import('../supabase/functions/_shared/actorCredentials.ts');
@@ -119,6 +142,8 @@ async function main() {
       where instance_id=${literal(binding.instanceId)} and epoch=1 and ${ownerClause});`;
   const users = [];
   const clients = [];
+  let finalActor;
+  let finalOwnerAuthorization;
   let configured = false;
   let failed = false;
   let actorMcp;
@@ -237,7 +262,7 @@ async function main() {
   const reauthenticateActor = (registered) => authenticateActor({ authorization: `Bearer ${registered.credential}`,
     requestId: `preparation-proof-${randomUUID()}`, transport: 'http', binding, rpc });
   const signup = async () => {
-    const browser = client(values.ANON_KEY);
+    const browser = createPublicClient();
     clients.push(browser);
     const suffix = randomUUID().replaceAll('-', '');
     const account = { email: `profile-proof-${suffix}@example.invalid`, password: `Synthetic-${randomUUID()}-aA1!` };
@@ -255,32 +280,16 @@ async function main() {
     return { browser, authorization, context, account };
   };
   try {
-    stage = 'required private preparation, step-up and receipt schema';
-    // An owned but unmigrated stack must be refused before creating fixtures:
-    // cleanup cannot safely reference tables that do not exist yet.
-    check(sql(`select (to_regclass('private.v2_delegated_preparations') is not null
-      and to_regclass('private.v2_step_up_requests') is not null
-      and to_regclass('private.v2_step_up_grants') is not null
-      and to_regclass('private.v2_step_up_preparations') is not null
-      and to_regclass('private.v2_booking_epoch_keys') is not null
-      and exists (select 1 from information_schema.columns where table_schema='private'
-        and table_name='v2_booking_receipts' and column_name='step_up_preparation_id')
-      and to_regprocedure('public.project_s_prepare_delegated_booking_v2(jsonb,uuid,uuid,jsonb)') is not null
-      and to_regprocedure('public.project_s_get_step_up_review_v2(jsonb,uuid)') is not null
-      and to_regprocedure('public.project_s_get_delegated_step_up_v2(jsonb,uuid)') is not null
-      and to_regprocedure('public.project_s_approve_step_up_v2(jsonb,uuid,uuid,uuid,bigint,text)') is not null
-      and to_regprocedure('public.project_s_revoke_step_up_v2(jsonb,uuid,bigint)') is not null
-      and to_regprocedure('public.project_s_commit_delegated_booking_v2(jsonb,uuid,uuid)') is not null
-      and to_regprocedure('public.project_s_read_delegated_booking_receipt_v2(jsonb,uuid)') is not null)::text;`) === 'true');
-    stage = 'empty instance before opening the test-only loopback listener';
-    check(sql('select count(*) from private.v2_authority_instance;') === '0');
+    if (!approvalStack) {
+      stage = 'required private preparation, step-up and receipt schema';
+      // The separate approval backend already checks schema and empty state
+      // before issuing any trusted client capability.
+      assertSyntheticAuthoritySchema(sql);
+      stage = 'empty instance before opening the test-only loopback listener';
+      check(sql('select count(*) from private.v2_authority_instance;') === '0');
+    }
     stage = 'owned PostgREST image and PostgreSQL version';
-    const rest = spawnSync('docker', [
-      'inspect', '--format', '{{.Config.Image}} {{.Image}}', 'supabase_rest_project-s-local',
-    ], { encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 4_096 });
-    check(!rest.error && rest.status === 0);
-    const image = rest.stdout.trim();
-    const databaseVersion = sql('show server_version_num;');
+    const { restImage: image, databaseVersion } = approvalStack ? backend : backend.readVersions();
     check(/^[-a-z\d./:_@]+ sha256:[a-f0-9]{64}$/i.test(image) && /^\d{6}$/.test(databaseVersion));
     stage = 'PostgREST function statement-timeout compatibility';
     await provePostgrestStatementTimeout({ sql, rpc });
@@ -289,12 +298,12 @@ async function main() {
       stage = 'guarded in-memory browser fixture build';
       const { buildStepUpBrowserAssets } = await import('./lib/step-up-browser-assets.mjs');
       browserAssets = await buildStepUpBrowserAssets({
-        supabaseUrl: origin.origin, supabasePublishableKey: values.ANON_KEY,
+        supabaseUrl: origin.origin, supabasePublishableKey: anonKey,
       });
     }
     const httpOptions = {
       binding,
-      auth: { getUser: (token) => { httpAuthCalls += 1; return server.auth.getUser(token); } },
+      auth: { getUser: (token) => { httpAuthCalls += 1; return auth.getUser(token); } },
       rpc: (name, args) => { httpRpcCalls += 1; return rpc(name, args); },
     };
     const readHandler = createStepUpReviewHandler(httpOptions);
@@ -314,7 +323,7 @@ async function main() {
           (origin !== null && origin !== binding.audience)) return denied();
       try {
         const owner = await authenticatePrincipal({ authorization: request.headers.get('authorization'),
-          requestId: randomUUID(), transport: 'http', binding, auth: server.auth });
+          requestId: randomUUID(), transport: 'http', binding, auth });
         if (owner.principalId !== target.principalId || selected() !== target) return denied();
         return Response.json(target.controlTarget, { headers });
       } catch { return denied(); }
@@ -373,9 +382,18 @@ async function main() {
       insert into private.v2_booking_epoch_keys(instance_id,epoch) values(${literal(binding.instanceId)},1);
       commit;`);
     configured = true;
+    if (approvalStack) {
+      stage = 'occupied approval backend refuses an additional admission';
+      let refused = false;
+      try { await admitLocalApprovalDemoBackend(); }
+      catch (error) { refused = /empty authority/.test(error?.message); }
+      check(refused && sql(`select count(*) from private.v2_authority_instance
+        where instance_id=${literal(binding.instanceId)} and epoch=1;`) === '1');
+    }
     stage = 'two independent real Auth signups and principal verification';
     const a = await signup();
     const b = await signup();
+    if (approvalStack) finalOwnerAuthorization = a.authorization;
     check(a.context.principalId !== b.context.principalId);
     record();
 
@@ -411,7 +429,7 @@ async function main() {
     record();
 
     stage = 'genuine authenticated and anonymous clients cannot invoke controls directly';
-    const untrusted = [a.browser, client(values.ANON_KEY)];
+    const untrusted = [a.browser, createPublicClient()];
     clients.push(untrusted[1]);
     for (const caller of untrusted) {
       const deniedCreate = await caller.rpc('project_s_create_booker_profile_v2', {
@@ -462,6 +480,7 @@ async function main() {
     const instantAfter = (minutes) => new Date(clock + minutes * 60_000).toISOString().replace('Z', '000Z');
     const registered = await registerActorCredential({ context: await reauthenticate(a),
       label: 'Synthetic mandate actor', expiresAt: instantAfter(120), binding, rpc });
+    if (approvalStack) finalActor = registered;
     const actorClient = actorClientFor(registered.credential);
     const actorContext = await authenticateActor({ authorization: `Bearer ${registered.credential}`,
       requestId: `profile-proof-${randomUUID()}`, transport: 'http', binding, rpc });
@@ -1528,6 +1547,14 @@ async function main() {
             and not exists(select 1 from private.v2_authority_principals where instance_id=${literal(binding.instanceId)} and epoch=1);
           commit;`);
         check(sql(`select count(*) from private.v2_authority_instance where instance_id=${literal(binding.instanceId)};`) === '0');
+        if (approvalStack && !failed) {
+          stage = 'removed approval fixtures and retired credentials';
+          check(users.length === 2 && sql(`select count(*) from auth.users where id in (${ids});`) === '0');
+          await refusal(() => reauthenticateActor(finalActor), 'AUTHENTICATION_REQUIRED', 401);
+          await refusal(() => authenticatePrincipal({ authorization: finalOwnerAuthorization,
+            requestId: randomUUID(), transport: 'http', binding, auth }), 'AUTHENTICATION_REQUIRED', 401);
+          console.log('Isolated approval fixture cleanup: both accounts absent and old actor and owner bearers refused.');
+        }
       }
       if (failed) stage = previousStage;
     } catch {

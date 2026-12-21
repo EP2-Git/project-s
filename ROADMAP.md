@@ -114,10 +114,15 @@ approval, confirmed booking, receipt and verified teardown. Implementation
 and the full verification requirements remain open.
 
 The internal approval stack provisioner uses a fresh, separate local project,
-loopback-only ports and staged configuration. Its CI probe checks empty
-authority tables, Auth readiness, refusal to reuse the stack, scoped shutdown
-and preservation of the existing signup-to-deletion demo. The interactive
-launcher, fixture lifecycle and full walkthrough verification are still required.
+loopback-only ports and staged configuration. Runtime admission verifies the
+owned backend, migrated empty authority state and local Auth before returning
+trusted fixture operations. Its CI probe exercises the connected synthetic
+approval fixture on that backend, including real browser review, receipt retry,
+rejected re-admission, account removal and old-credential refusal. It checks
+empty authority state and the previously seeded records before scoped shutdown,
+plus preservation of the existing signup-to-deletion demo. The interactive
+launcher, confirmed booking within existing authority, deliberate start/finish
+and clean manual reruns remain required before enabling the full walkthrough.
 
 ## Later — 0.3.0-prealpha: Bilateral agent proof
 
