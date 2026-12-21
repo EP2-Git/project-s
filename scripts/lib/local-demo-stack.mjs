@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createClient } from '@supabase/supabase-js';
 import { acquireBootstrapLock, configuredPorts, environmentProblems, parseEnv, portAvailable } from './local-setup.mjs';
 
 const hash = (value) => createHash('sha256').update(value).digest('hex');
@@ -67,8 +68,8 @@ function setup({ root = process.cwd(), env = process.env, run = runDefault, prob
   const containerName = `supabase_db_${projectId}`;
   const networkName = `${projectId}-loopback`;
   for (const path of [workdir, markerPath, publicPath, resolve(root, 'supabase/functions/.env'), resolve(workdir, 'supabase/functions/.env')]) ownedPath(root, path);
-  const invoke = (command, args, { cwd = root, timeout = 20_000 } = {}) => {
-    const result = run(command, args, { cwd, timeout, env });
+  const invoke = (command, args, { cwd = root, timeout = 20_000, input } = {}) => {
+    const result = run(command, args, { cwd, timeout, env, ...(input === undefined ? {} : { input }) });
     if (!successful(result)) fail('local command');
     return String(result.stdout ?? '').trim();
   };
@@ -155,7 +156,7 @@ function setup({ root = process.cwd(), env = process.env, run = runDefault, prob
         || (name === containerName && item.Id !== marker.databaseContainerId)) fail('approval project ownership');
     }
   };
-  const context = (marker) => {
+  const context = (marker, captureStatus) => {
     assertNetworkBindings(marker);
     if (approval) assertApprovalOwnership(marker);
     const values = parseEnv(cli(['status', '-o', 'env']));
@@ -164,6 +165,7 @@ function setup({ root = process.cwd(), env = process.env, run = runDefault, prob
     if (Object.keys(publicValues).sort().join(',') !== 'VITE_SUPABASE_PUBLISHABLE_KEY,VITE_SUPABASE_URL'
       || publicValues.VITE_SUPABASE_URL !== values.API_URL || publicValues.VITE_SUPABASE_PUBLISHABLE_KEY !== values.ANON_KEY
       || environmentProblems(publicValues).length) fail('browser configuration');
+    if (captureStatus) captureStatus(values);
     return { root, workdir, projectId, containerName, dbId: marker.databaseContainerId, networkId: marker.networkId, sourceDigest,
       apiUrl: values.API_URL, anonKey: values.ANON_KEY, ...(approval ? { publicEnvPath: publicPath } : {}) };
   };
@@ -284,6 +286,190 @@ export async function assertLocalApprovalDemoStack(options = {}) {
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('Local demo stack refused at:')) throw error;
     fail('configuration or command');
+  }
+}
+
+/** Shared prerequisite for synthetic fixtures; checks only, with no issuance. */
+export function assertSyntheticAuthoritySchema(sql) {
+  try {
+    if (sql(`select (to_regclass('private.v2_delegated_preparations') is not null
+      and to_regclass('private.v2_step_up_requests') is not null
+      and to_regclass('private.v2_step_up_grants') is not null
+      and to_regclass('private.v2_step_up_preparations') is not null
+      and to_regclass('private.v2_booking_epoch_keys') is not null
+      and exists (select 1 from information_schema.columns where table_schema='private'
+        and table_name='v2_booking_receipts' and column_name='step_up_preparation_id')
+      and to_regprocedure('public.project_s_prepare_delegated_booking_v2(jsonb,uuid,uuid,jsonb)') is not null
+      and to_regprocedure('public.project_s_get_step_up_review_v2(jsonb,uuid)') is not null
+      and to_regprocedure('public.project_s_get_delegated_step_up_v2(jsonb,uuid)') is not null
+      and to_regprocedure('public.project_s_approve_step_up_v2(jsonb,uuid,uuid,uuid,bigint,text)') is not null
+      and to_regprocedure('public.project_s_revoke_step_up_v2(jsonb,uuid,bigint)') is not null
+      and to_regprocedure('public.project_s_commit_delegated_booking_v2(jsonb,uuid,uuid)') is not null
+      and to_regprocedure('public.project_s_read_delegated_booking_receipt_v2(jsonb,uuid)') is not null
+      and to_regclass('private.v2_authority_instance') is not null
+      and to_regclass('private.v2_authority_principals') is not null
+      and to_regclass('private.v2_actor_credentials') is not null
+      and to_regclass('private.v2_authority_events') is not null
+      and to_regclass('private.v2_booker_profiles') is not null
+      and to_regclass('private.v2_mandate_reviews') is not null
+      and to_regclass('private.v2_mandates') is not null
+      and to_regclass('private.v2_authority_recovery_fence') is not null
+      and to_regprocedure('public.project_s_register_actor_v2(jsonb,uuid,uuid,bytea,text,timestamptz)') is not null
+      and to_regprocedure('public.project_s_get_actor_credential_v2(uuid,uuid,bigint)') is not null
+      and to_regprocedure('public.project_s_revoke_actor_v2(jsonb,uuid,bigint)') is not null
+      and to_regprocedure('public.project_s_create_booker_profile_v2(jsonb,uuid,jsonb)') is not null
+      and to_regprocedure('public.project_s_delete_booker_profile_v2(jsonb,uuid,bigint)') is not null
+      and to_regprocedure('public.project_s_create_mandate_review_v2(jsonb,uuid,jsonb)') is not null
+      and to_regprocedure('public.project_s_approve_mandate_v2(jsonb,uuid,uuid,bigint,text)') is not null
+      and to_regprocedure('public.project_s_get_mandate_v2(jsonb,uuid)') is not null
+      and to_regprocedure('public.project_s_revoke_mandate_v2(jsonb,uuid,bigint)') is not null)::text;`) !== 'true') {
+      fail('synthetic authority schema');
+    }
+  } catch { fail('synthetic authority schema'); }
+}
+
+// Role inspection prevents accidentally selecting the wrong CLI key. It does
+// not verify JWT signatures; the owned local services still verify each call.
+const apiKeyRole = (value) => {
+  if (typeof value !== 'string' || !value || value.length > 4_096 || /\s/.test(value)) return null;
+  if (/^sb_publishable_[A-Za-z0-9_-]+$/.test(value)) return 'anon';
+  if (/^sb_secret_[A-Za-z0-9_-]+$/.test(value)) return 'service_role';
+  const parts = value.split('.');
+  if (parts.length !== 3 || !parts.every((part) => /^[A-Za-z0-9_-]+$/.test(part))) return null;
+  try {
+    const role = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')).role;
+    return ['anon', 'service_role'].includes(role) ? role : null;
+  } catch { return null; }
+};
+
+/** Trusted local backend only: no authority configuration, fixtures or listener. */
+export async function admitLocalApprovalDemoBackend({ clientFactory = createClient, fetch: send = globalThis.fetch, ...options } = {}) {
+  try {
+    const state = setup(options, true);
+    let values;
+    const context = Object.freeze(state.context(state.readMarker(), (status) => { values = status; }));
+    const { apiUrl, anonKey, dbId } = context;
+    const serviceKey = values.SERVICE_ROLE_KEY;
+    if (apiKeyRole(anonKey) !== 'anon' || apiKeyRole(serviceKey) !== 'service_role' || serviceKey === anonKey) fail('approval backend keys');
+    const gatewayName = `supabase_kong_${context.projectId}`;
+    const readGateway = () => {
+      try {
+        const gateway = JSON.parse(state.invoke('docker', ['inspect', '--format', '{{json .}}', gatewayName]));
+        const ports = Object.values(gateway.NetworkSettings?.Ports ?? {});
+        if (!/^[a-f0-9]{64}$/.test(gateway.Id) || gateway.Name !== `/${gatewayName}` || gateway.State?.Running !== true
+          || gateway.Config?.Labels?.['com.supabase.cli.project'] !== context.projectId
+          || !samePath(gateway.Config?.Labels?.['com.supabase.cli.workdir'] ?? '', context.workdir)
+          || Object.keys(gateway.NetworkSettings?.Networks ?? {}).join(',') !== state.networkName
+          || gateway.NetworkSettings?.Networks?.[state.networkName]?.NetworkID !== context.networkId
+          || ports.some((bindings) => bindings !== null && (!Array.isArray(bindings)
+            || bindings.some((binding) => binding.HostIp !== '127.0.0.1')))
+          || ports.filter(Array.isArray).flat().filter((binding) => binding.HostPort === '54321').length !== 1) {
+          fail('approval backend identity');
+        }
+        return gateway.Id;
+      } catch { fail('approval backend identity'); }
+    };
+    const gatewayId = readGateway();
+    const assertPinnedBackend = () => {
+      if (state.inspectDb() !== dbId || readGateway() !== gatewayId) fail('approval backend identity');
+    };
+    const sql = (query) => {
+      try {
+        if (typeof query !== 'string' || !query || state.inspectDb() !== dbId) fail('approval backend sql');
+        return state.invoke('docker', ['exec', '-i', dbId, 'psql', '-X', '-q', '-A', '-t',
+          '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', 'postgres'], { input: query });
+      } catch { fail('approval backend sql'); }
+    };
+    assertSyntheticAuthoritySchema(sql);
+    // The migration-owned recovery fence is deliberately initialized; every
+    // authority/receipt table below must be empty before a new runtime is admitted.
+    if (sql(`select (not exists(select 1 from private.v2_authority_instance)
+      and not exists(select 1 from private.v2_authority_principals)
+      and not exists(select 1 from private.v2_actor_credentials)
+      and not exists(select 1 from private.v2_authority_events)
+      and not exists(select 1 from private.v2_booker_profiles)
+      and not exists(select 1 from private.v2_mandate_reviews)
+      and not exists(select 1 from private.v2_mandates)
+      and not exists(select 1 from private.v2_delegated_preparations)
+      and not exists(select 1 from private.v2_step_up_requests)
+      and not exists(select 1 from private.v2_step_up_grants)
+      and not exists(select 1 from private.v2_step_up_preparations)
+      and not exists(select 1 from private.v2_booking_epoch_keys)
+      and not exists(select 1 from private.v2_booking_receipts))::text;`) !== 'true') fail('empty authority state');
+
+    const restImage = state.invoke('docker', ['inspect', '--format', '{{.Config.Image}} {{.Image}}', `supabase_rest_${context.projectId}`]);
+    const databaseVersion = sql('show server_version_num;');
+    if (!/^[-a-z\d./:_@]+ sha256:[a-f0-9]{64}$/i.test(restImage) || !/^\d{6}$/.test(databaseVersion)
+      || restImage.includes(serviceKey) || restImage.includes(anonKey)) fail('approval backend runtime');
+
+    const guardedFetch = async (input, init) => {
+      try {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.origin !== apiUrl || url.username || url.password) fail('approval backend request');
+        assertPinnedBackend();
+        const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+        const deadline = AbortSignal.timeout(10_000);
+        const response = await send(input, { ...init, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
+          redirect: 'error', signal: callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline });
+        if (response.redirected || response.type === 'opaqueredirect' || (response.url && response.url !== url.href)) {
+          try { void response.body?.cancel().catch(() => undefined); } catch { /* Preserve the fixed refusal. */ }
+          fail('approval backend request');
+        }
+        return response;
+      } catch { fail('approval backend request'); }
+    };
+    try {
+      const health = await guardedFetch(`${apiUrl}/auth/v1/health`, { headers: { apikey: anonKey } });
+      let deadline;
+      try {
+        await Promise.race([health.body?.cancel(), new Promise((_, reject) => {
+          deadline = setTimeout(() => reject(new Error('Health cancellation did not finish.')), 10_000);
+        })]);
+      } finally { clearTimeout(deadline); }
+      if (health.status !== 200 || !health.ok) fail('approval backend health');
+    } catch { fail('approval backend health'); }
+    let currentServiceKey;
+    const current = state.context(state.readMarker(), (status) => { currentServiceKey = status.SERVICE_ROLE_KEY; });
+    if (current.dbId !== dbId || current.networkId !== context.networkId || current.sourceDigest !== context.sourceDigest
+      || current.apiUrl !== apiUrl || current.anonKey !== anonKey || currentServiceKey !== serviceKey) fail('approval backend identity');
+    assertPinnedBackend();
+
+    const client = (key) => {
+      try {
+        return clientFactory(apiUrl, key, {
+          auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+          global: { fetch: guardedFetch },
+        });
+      } catch { fail('approval backend client'); }
+    };
+    const server = client(serviceKey);
+    const canonicalMessages = new Set(['VERSION_CONFLICT', 'SLOT_UNAVAILABLE', 'PREPARATION_STALE', 'OUTSIDE_BOOKING_WINDOW',
+      'IDEMPOTENCY_KEY_REUSED', 'MANDATE_EXPIRED', 'RECEIPT_UNAVAILABLE', 'canceling statement due to statement timeout']);
+    const rpc = async (name, args) => {
+      try {
+        const result = await server.rpc(name, args);
+        const code = result?.error?.code;
+        if (!result || result.error) return { data: null, error: {
+          code: typeof code === 'string' && /^[A-Z0-9]{5,8}$/.test(code) ? code : 'XX000',
+          message: canonicalMessages.has(result?.error?.message) ? result.error.message : 'The authority operation could not complete.',
+        } };
+        return { data: result.data, error: null };
+      } catch { fail('approval backend rpc'); }
+    };
+    const authFailure = () => ({ data: { user: null }, error: { message: 'Authentication is required.' } });
+    const auth = { getUser: async (token) => {
+      if (typeof token !== 'string' || !token || /\s/.test(token) || token.startsWith('psa2.') || token === serviceKey || token === anonKey) return authFailure();
+      try {
+        const result = await server.auth.getUser(token);
+        const user = result?.data?.user;
+        return result?.error || typeof user?.id !== 'string' ? authFailure()
+          : { data: { user: { id: user.id, is_anonymous: user.is_anonymous } }, error: null };
+      } catch { return authFailure(); }
+    } };
+    return { context, sql, rpc, auth, createPublicClient: () => client(anonKey), restImage, databaseVersion };
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Local demo stack refused at:')) throw error;
+    fail('approval backend admission');
   }
 }
 
