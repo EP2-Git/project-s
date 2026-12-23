@@ -6,7 +6,7 @@ import { collectDoctor, parseEnv } from './lib/local-setup.mjs';
 import { admitLocalApprovalDemoBackend, assertSyntheticAuthoritySchema } from './lib/local-demo-stack.mjs';
 import { provePostgrestStatementTimeout } from './lib/postgrest-statement-timeout-proof.mjs';
 import { PROJECT_S_MCP_PROTOCOL_VERSION, startProjectSActorMcpClient } from './lib/project-s-mcp-client.mjs';
-import { startStepUpHttpProof } from './lib/step-up-http-proof.mjs';
+import { startLocalApprovalHttpListener, startStepUpHttpProof } from './lib/step-up-http-proof.mjs';
 import { ownerAgentTargetPath } from '../tests/fixtures/live-step-up-review/revoke-target.mjs';
 import { ownerProfileTargetPath } from '../tests/fixtures/live-step-up-review/profile-target.mjs';
 
@@ -163,6 +163,7 @@ async function main() {
   let dropProfileDeleteFor;
   let httpAuthCalls = 0;
   let httpRpcCalls = 0;
+  let httpDispatchCalls = 0;
   let httpPassed = 0;
   const httpRecord = () => { httpPassed += 1; };
   const httpRefusal = async (operation, kind) => {
@@ -328,8 +329,10 @@ async function main() {
         return Response.json(target.controlTarget, { headers });
       } catch { return denied(); }
     };
-    httpProof = await startStepUpHttpProof({
+    const startListener = approvalStack ? startLocalApprovalHttpListener : startStepUpHttpProof;
+    httpProof = await startListener({
       handler: (request) => {
+        httpDispatchCalls += 1;
         if (!configured) return new Response('Synthetic proof is not configured.', { status: 503 });
         const path = new URL(request.url).pathname;
         if (path === ownerAgentTargetPath) return readOwnerTarget(request, () => ownerAgentTarget);
@@ -752,9 +755,47 @@ async function main() {
     stage = 'HTTP browser Origin and client context overrides fail before RPC';
     const beforeOriginAuth = httpAuthCalls;
     const beforeOriginRpc = httpRpcCalls;
-    const foreignOrigin = await httpProblem(reviewId, a.authorization, { origin: 'https://foreign.example.invalid' });
-    check(foreignOrigin.code === 'FORBIDDEN' && foreignOrigin.status === 403 &&
-      httpAuthCalls === beforeOriginAuth && httpRpcCalls === beforeOriginRpc);
+    if (approvalStack) {
+      // The approval listener rejects hostile transport metadata before the
+      // handler, even when the request would otherwise be a valid approval.
+      stage = 'isolated approval listener refuses foreign origin and proxy overrides before dispatch';
+      const beforeDispatch = httpDispatchCalls;
+      const sequence = () => sql(`select event_sequence from private.v2_authority_principals
+        where instance_id=${literal(binding.instanceId)} and epoch=1 and principal_id=${literal(a.context.principalId)};`);
+      const beforeSequence = sequence();
+      for (const [headers, status] of [
+        [{ origin: 'https://foreign.example.invalid' }, 403],
+        [{ origin: 'null' }, 403],
+        [{ origin: binding.audience, forwarded: 'host=foreign.example.invalid' }, 400],
+        [{ origin: binding.audience, 'x-forwarded-host': 'foreign.example.invalid' }, 400],
+        [{ origin: binding.audience, 'x-forwarded-proto': 'https' }, 400],
+        [{ origin: binding.audience, 'x-real-ip': '127.0.0.1' }, 400],
+      ]) {
+        const signal = AbortSignal.timeout(10_000);
+        const response = await fetch(`${httpProof.origin}/api/v2/authority/step-ups/${reviewId}/approve`, {
+          method: 'POST', redirect: 'error', credentials: 'omit', cache: 'no-store', signal,
+          headers: { authorization: a.authorization, 'content-type': PROJECT_S_V2_CONTRACT_MEDIA_TYPE, ...headers },
+          body: JSON.stringify({ expectedRevision: 1, summaryDigest: exactReview.summaryDigest }),
+        });
+        check(response.status === status && response.headers.get('content-type') === 'application/json' &&
+          response.headers.get('cache-control') === 'no-store' && response.headers.get('x-content-type-options') === 'nosniff' &&
+          response.headers.get('referrer-policy') === 'no-referrer' &&
+          ![...response.headers.keys()].some((name) => name.startsWith('access-control-')));
+        const body = await readBoundedText(response.body, STEP_UP_REVIEW_RESPONSE_MAX_BYTES, { signal });
+        check(body === JSON.stringify({ error: 'Synthetic HTTP proof request failed.' }));
+      }
+      check(httpDispatchCalls === beforeDispatch && httpAuthCalls === beforeOriginAuth && httpRpcCalls === beforeOriginRpc);
+      check(sequence() === beforeSequence && sql(`select count(*) from private.v2_step_up_requests
+        where review_id=${literal(reviewId)} and state='pending';`) === '1' &&
+        sql(`select count(*) from private.v2_step_up_grants where review_id=${literal(reviewId)};`) === '0');
+      console.log('Isolated approval listener refused foreign Origin and proxy overrides before dispatch, Auth, RPC or authority changes.');
+    } else {
+      // Keep the ordinary connected proof's canonical handler-level refusal.
+      const foreignOrigin = await httpProblem(reviewId, a.authorization, { origin: 'https://foreign.example.invalid' });
+      check(foreignOrigin.code === 'FORBIDDEN' && foreignOrigin.status === 403 &&
+        httpAuthCalls === beforeOriginAuth && httpRpcCalls === beforeOriginRpc);
+    }
+    stage = 'HTTP client context overrides fail before RPC';
     const identityOverride = await httpProblem(reviewId, a.authorization, {
       method: 'POST', action: '/approve', origin: binding.audience,
       input: { expectedRevision: 1, summaryDigest: exactReview.summaryDigest, principalId: b.context.principalId },
