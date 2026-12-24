@@ -30,6 +30,16 @@ additional proof is CI-only and preserves the owned stack for diagnosis if
 the child fails, cleanup is uncertain or the preservation check fails. The
 manual approval launcher and its repeatability gates remain open.
 
+The isolated approval variant uses the strict ephemeral loopback listener
+required by ADR 0007. Native requests and same-origin browser navigation can
+omit Origin. A supplied Origin must match the exact listener origin, Host must
+appear exactly once with the expected value, and ambiguous headers or proxy
+overrides are refused before dispatch. The real fixture attempts valid owner
+approval requests with foreign Origin or proxy headers and checks that no
+handler, Auth or RPC call, authority event or grant results. The standard
+connected proof retains its canonical handler-level foreign-Origin check.
+Both listeners share the existing bounded request and shutdown behavior.
+
 The suite also checks statement-timeout behavior in the owned PostgREST
 runtime. Two short-lived read-only functions run the same fixed wait. The
 direct SQL and unconfigured RPC controls must finish. The function carrying

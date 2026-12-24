@@ -49,6 +49,30 @@ const fixedResponse = async (response, status) => {
   await endResponse(response, JSON.stringify({ error: failure }));
 };
 
+const proxyOverrideHeaders = new Set(['forwarded', 'x-forwarded', 'x-real-ip', 'x-original-host',
+  'x-original-url', 'x-rewrite-url', 'x-http-host-override', 'x-host']);
+const nativeAdmissionStatus = (incoming, origin) => {
+  const hosts = [];
+  const origins = [];
+  for (let index = 0; index < incoming.rawHeaders.length; index += 2) {
+    const name = incoming.rawHeaders[index].toLowerCase();
+    const value = incoming.rawHeaders[index + 1];
+    if (proxyOverrideHeaders.has(name) || name.startsWith('x-forwarded-')) return 400;
+    if (name === 'host') hosts.push(value);
+    if (name === 'origin') origins.push(value);
+  }
+  if (incoming.socket.remoteAddress !== '127.0.0.1' || hosts.length !== 1 || hosts[0] !== new URL(origin).host || origins.length > 1) return 400;
+  if (!origins.length || origins[0] === origin) return 0;
+  const value = origins[0];
+  if (value === 'null') return 403;
+  if (!value || /[\s,]/.test(value)) return 400;
+  try {
+    const supplied = new URL(value);
+    if (!['http:', 'https:'].includes(supplied.protocol) || value !== supplied.origin) return 400;
+  } catch { return 400; }
+  return 403;
+};
+
 const sendResponse = async (outgoing, response, signal, method) => {
   outgoing.statusCode = response.status;
   for (const [name, value] of response.headers) {
@@ -84,7 +108,7 @@ const sendResponse = async (outgoing, response, signal, method) => {
   }
 };
 
-export const startStepUpHttpProof = async ({ handler, dropResponse, timeoutMs = 10_000 } = {}) => {
+const startHttpProof = async ({ handler, dropResponse, timeoutMs = 10_000 } = {}, strictAdmission = false) => {
   if (typeof handler !== 'function' ||
       (dropResponse !== undefined && typeof dropResponse !== 'function') ||
       !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10_000) {
@@ -95,7 +119,7 @@ export const startStepUpHttpProof = async ({ handler, dropResponse, timeoutMs = 
   const sockets = new Set();
   const active = new Set();
   const tasks = new Set();
-  const server = createServer({ maxHeaderSize: 16_384 }, (incoming, outgoing) => {
+  const server = createServer({ maxHeaderSize: 16_384, ...(strictAdmission ? { requireHostHeader: false } : {}) }, (incoming, outgoing) => {
     const controller = new AbortController();
     active.add(controller);
     const cancel = () => controller.abort();
@@ -114,6 +138,10 @@ export const startStepUpHttpProof = async ({ handler, dropResponse, timeoutMs = 
       try {
         const target = incoming.url ?? '';
         if (closing || !origin) { await fixedResponse(outgoing, 503); return; }
+        if (strictAdmission) {
+          const refusal = nativeAdmissionStatus(incoming, origin);
+          if (refusal) { await fixedResponse(outgoing, refusal); return; }
+        }
         if (incoming.socket.remoteAddress !== '127.0.0.1' || incoming.headers.host !== new URL(origin).host ||
             !target.startsWith('/') || target.startsWith('//') || target.includes('#')) {
           await fixedResponse(outgoing, 400); return;
@@ -166,6 +194,9 @@ export const startStepUpHttpProof = async ({ handler, dropResponse, timeoutMs = 
     // Supplied Auth/RPC work may continue after its HTTP caller disconnects.
     void task.then(() => tasks.delete(task), () => tasks.delete(task));
   });
+  // Keep the full raw list for strict admission. The existing byte ceiling
+  // still bounds it; Node's default count truncation could hide a late override.
+  if (strictAdmission) server.maxHeadersCount = 0;
   server.requestTimeout = timeoutMs;
   server.headersTimeout = timeoutMs;
   server.keepAliveTimeout = 1;
@@ -221,3 +252,9 @@ export const startStepUpHttpProof = async ({ handler, dropResponse, timeoutMs = 
     },
   };
 };
+
+/** Existing automated proof transport, preserving its original admission. */
+export const startStepUpHttpProof = (options) => startHttpProof(options);
+
+/** Fixed native admission for the separately guarded local approval runtime. */
+export const startLocalApprovalHttpListener = (options) => startHttpProof(options, true);

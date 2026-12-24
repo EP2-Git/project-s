@@ -120,7 +120,9 @@ trusted fixture operations. Its CI probe exercises the connected synthetic
 approval fixture on that backend, including real browser review, receipt retry,
 rejected re-admission, account removal and old-credential refusal. It checks
 empty authority state and the previously seeded records before scoped shutdown,
-plus preservation of the existing signup-to-deletion demo. The interactive
+plus preservation of the existing signup-to-deletion demo. The isolated proof
+uses strict loopback Host, Origin and forwarded-header admission and checks
+that denied transport requests cannot reach authority operations. The interactive
 launcher, confirmed booking within existing authority, deliberate start/finish
 and clean manual reruns remain required before enabling the full walkthrough.
 
