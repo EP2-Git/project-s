@@ -40,6 +40,18 @@ handler, Auth or RPC call, authority event or grant results. The standard
 connected proof retains its canonical handler-level foreign-Origin check.
 Both listeners share the existing bounded request and shutdown behavior.
 
+During the isolated proof's browser decline and actor booking journey, the
+listener uses the scoped routes intended for the local walkthrough. They serve
+the sign-in and review pages and built assets. Valid review links get the
+same sign-in shell. The handlers verify the caller before the demo admits the
+selected review, pending decline, original actor booking or known receipt to
+Core. Foreign and unselected references get the same redacted refusal. Other
+app pages and proof-only routes have no fallback. The proof also exercises
+exact booking retry after a lost response. The broader automated proof tests
+the private control handlers separately. The browser bundle is still the
+test fixture. An approval-only browser entry and operator lifecycle are needed
+before a manual walkthrough can be enabled.
+
 The suite also checks statement-timeout behavior in the owned PostgREST
 runtime. Two short-lived read-only functions run the same fixed wait. The
 direct SQL and unconfigured RPC controls must finish. The function carrying
