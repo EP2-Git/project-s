@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createClient } from '@supabase/supabase-js';
+import { createLocalApprovalDemoRoutes, createLocalApprovalDemoRpc } from './lib/local-approval-demo-routes.mjs';
 import { collectDoctor, parseEnv } from './lib/local-setup.mjs';
 import { admitLocalApprovalDemoBackend, assertSyntheticAuthoritySchema } from './lib/local-demo-stack.mjs';
 import { provePostgrestStatementTimeout } from './lib/postgrest-statement-timeout-proof.mjs';
@@ -164,6 +165,8 @@ async function main() {
   let httpAuthCalls = 0;
   let httpRpcCalls = 0;
   let httpDispatchCalls = 0;
+  let approvalRouteScope;
+  let approvalOperationCalls = 0;
   let httpPassed = 0;
   const httpRecord = () => { httpPassed += 1; };
   const httpRefusal = async (operation, kind) => {
@@ -315,6 +318,23 @@ async function main() {
     const actorPrepareHandler = createDelegatedBookingPrepareHandler({ binding, rpc });
     const actorCommitHandler = createDelegatedBookingCommitHandler({ binding, rpc });
     const actorReceiptHandler = createDelegatedBookingReceiptHandler({ binding, rpc });
+    const approvalRpc = createLocalApprovalDemoRpc({
+      getScope: () => approvalRouteScope,
+      rpc: (name, args) => {
+        if (name !== 'project_s_get_actor_credential_v2') approvalOperationCalls += 1;
+        return httpOptions.rpc(name, args);
+      },
+    });
+    const approvalHttpOptions = { ...httpOptions, rpc: approvalRpc };
+    const approvalRoutes = createLocalApprovalDemoRoutes({
+      browserAssets,
+      readReview: createStepUpReviewHandler(approvalHttpOptions),
+      decideReview: createStepUpActionHandler(approvalHttpOptions),
+      readStepUp: createDelegatedStepUpHandler(approvalHttpOptions),
+      prepareBooking: createDelegatedBookingPrepareHandler(approvalHttpOptions),
+      commitBooking: createDelegatedBookingCommitHandler(approvalHttpOptions),
+      readReceipt: createDelegatedBookingReceiptHandler(approvalHttpOptions),
+    });
     const readOwnerTarget = async (request, selected) => {
       const headers = { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
       const denied = () => new Response(null, { status: 403, headers });
@@ -334,6 +354,9 @@ async function main() {
       handler: (request) => {
         httpDispatchCalls += 1;
         if (!configured) return new Response('Synthetic proof is not configured.', { status: 503 });
+        // The scoped phases exercise the prospective demo routes with no
+        // fallback into the broader, automated-only regression proof.
+        if (approvalRouteScope !== undefined) return approvalRoutes(request, approvalRouteScope);
         const path = new URL(request.url).pathname;
         if (path === ownerAgentTargetPath) return readOwnerTarget(request, () => ownerAgentTarget);
         if (path === ownerProfileTargetPath) return readOwnerTarget(request, () => ownerProfileTarget);
@@ -1061,8 +1084,15 @@ async function main() {
       return { mandate: nextMandate, input: nextInput, exact: nextExact, stepUp };
     };
 
+    const readyApprovalRoutes = () => ({
+      origin: httpProof.origin, ownerPrincipalId: a.context.principalId, actorId: registered.actorId,
+    });
     stage = 'pending step-up revocation is idempotent and leaves original authority active';
+    if (approvalStack) approvalRouteScope = readyApprovalRoutes();
     const linkedStepUp = await createPendingStepUp();
+    if (approvalRouteScope) Object.assign(approvalRouteScope, {
+      reviewId: linkedStepUp.exact.reviewId, reviewRevision: linkedStepUp.exact.revision,
+    });
     if (browserProof) {
       stage = 'real desktop keyboard declines the exact pending request';
       await browserProof.decline({ reviewId: linkedStepUp.exact.reviewId, exactReview: linkedStepUp.exact });
@@ -1079,6 +1109,7 @@ async function main() {
       JSON.stringify(pendingStepRevoke) === JSON.stringify(pendingStepRevokeRetry));
     const pendingOriginal = await getMandate({ context: await reauthenticate(a), mandateId: linkedStepUp.mandate.mandateId, binding, rpc });
     check(pendingOriginal.state === 'active' && pendingOriginal.remainingUses === 1);
+    approvalRouteScope = undefined;
     httpRecord();
     record();
 
@@ -1156,6 +1187,7 @@ async function main() {
     record();
 
     stage = 'local actor MCP requests the same approval link used by the browser';
+    if (approvalStack) approvalRouteScope = readyApprovalRoutes();
     const bookingStepUp = await createPendingStepUp(slots[2].startAt, async (input) => {
       const { error } = await callActorMcp(
         'project_s_prepare_delegated_booking_v2', input, v2ProblemEnvelopeSchema, true);
@@ -1163,9 +1195,44 @@ async function main() {
       return error.stepUp;
     });
     const { reviewId: bookingReviewId, reviewUrl, expiresAt: reviewExpiresAt } = bookingStepUp.stepUp;
+    if (approvalRouteScope) Object.assign(approvalRouteScope, {
+      reviewId: bookingReviewId, reviewRevision: bookingStepUp.exact.revision,
+    });
     check(reviewUrl === `${httpProof.origin}/authority/review#review=${bookingReviewId}`);
     const sdkStepUp = await actorSdkProblem(() => actorClient.prepareBooking(bookingStepUp.input), 428, 'STEP_UP_REQUIRED');
     check(JSON.stringify(sdkStepUp.stepUp) === JSON.stringify(bookingStepUp.stepUp));
+
+    if (approvalStack) {
+      stage = 'isolated demo routes refuse unselected references and excluded proof routes';
+      const beforeOperations = approvalOperationCalls;
+      const beforeAuthCalls = httpAuthCalls;
+      const beforeRpcCalls = httpRpcCalls;
+      const loginShell = async (reference) => {
+        const returnTo = `/authority/review#review=${reference}`;
+        const signal = AbortSignal.timeout(10_000);
+        const login = await fetch(`${httpProof.origin}/login?${new URLSearchParams({ returnTo })}`, {
+          redirect: 'error', credentials: 'omit', signal,
+        });
+        check(login.status === 200 && login.headers.get('content-type') === 'text/html; charset=utf-8');
+        return readBoundedText(login.body, STEP_UP_REVIEW_RESPONSE_MAX_BYTES, { signal });
+      };
+      check(await loginShell(bookingReviewId) === await loginShell(randomUUID()));
+      for (const path of [ownerAgentTargetPath, ownerProfileTargetPath, '/dashboard', '/login']) {
+        const response = await fetch(`${httpProof.origin}${path}`, {
+          redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(10_000),
+          headers: { authorization: a.authorization },
+        });
+        check(response.status === 404 && response.headers.get('cache-control') === 'no-store' && await response.text() === '');
+      }
+      check(httpAuthCalls === beforeAuthCalls && httpRpcCalls === beforeRpcCalls);
+      const otherReview = deletionStepUp.exact.reviewId;
+      const unselected = await httpProblem(otherReview, a.authorization);
+      const foreign = await httpProblem(bookingReviewId, b.authorization);
+      check(unselected.code === 'FORBIDDEN' && JSON.stringify(unselected) === JSON.stringify(foreign));
+      await actorStepUpProblem(otherReview, `Bearer ${registered.credential}`);
+      await actorReceiptProblem(randomUUID(), `Bearer ${registered.credential}`);
+      check(approvalOperationCalls === beforeOperations);
+    }
 
     stage = 'requesting actor receives only its pending continuation status';
     const { data: pendingStatus } = await actorClient.getStepUp(bookingReviewId);
@@ -1221,6 +1288,14 @@ async function main() {
         input: { expectedRevision: bookingStepUp.exact.revision, summaryDigest: bookingStepUp.exact.summaryDigest },
         binding, rpc });
     }
+    if (approvalStack) {
+      stage = 'demo decline route refuses a post-approval revocation';
+      const beforeOperations = approvalOperationCalls;
+      const deniedRevoke = await httpProblem(bookingReviewId, a.authorization, {
+        method: 'POST', action: '/revoke', input: { expectedRevision: bookingStepUp.exact.revision + 1 },
+      });
+      check(deniedRevoke.code === 'FORBIDDEN' && approvalOperationCalls === beforeOperations);
+    }
     stage = 'original actor retrieves the approved preparation through its own HTTP request';
     const { data: approvedStatus } = await actorClient.getStepUp(bookingReviewId);
     check(approvedStatus.state === 'approved' && approvedStatus.reviewId === bookingReviewId &&
@@ -1246,6 +1321,7 @@ async function main() {
       where instance_id=${literal(binding.instanceId)} and epoch=1
       and preparation_id=${literal(bookingInput.preparationId)};`);
     check(uuid(committedReceiptId));
+    if (approvalRouteScope) approvalRouteScope.receiptId = committedReceiptId;
 
     stage = 'exact retry through local actor MCP recovers the original SDK booking';
     const { data: mcpRetry } = await callActorMcp(
@@ -1265,6 +1341,10 @@ async function main() {
     await actorReceiptProblem(receipt.receiptId, a.authorization, 401);
     await actorHttpProblem('bookings', foreignActorAuthorization, bookingInput, 403, 'FORBIDDEN');
     await actorHttpProblem('bookings', a.authorization, bookingInput, 401, 'AUTHENTICATION_REQUIRED');
+    approvalRouteScope = undefined;
+    if (approvalStack) {
+      console.log('Isolated demo routes verified browser decisions and actor booking/receipt. Foreign and unselected references returned redacted refusals without reaching resource operations.');
+    }
 
     stage = 'approved competing request receives a structured slot-unavailable refusal';
     const { data: competingStatus } = await actorClient.getStepUp(deletionStepUp.exact.reviewId);
@@ -1540,6 +1620,7 @@ async function main() {
   } catch {
     failed = true;
   } finally {
+    if (approvalStack) approvalRouteScope = null;
     let previousStage = stage;
     let httpQuiescent = true;
     stage = 'local actor MCP shutdown before listener or fixture cleanup';
