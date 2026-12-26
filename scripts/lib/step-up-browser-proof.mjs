@@ -12,6 +12,7 @@ const operationDeadline = 45_000;
 const closeDeadline = 10_000;
 const phone = { width: 390, height: 844 };
 const desktop = { width: 1280, height: 900 };
+const demoLabel = 'Local booking approval demo';
 const differenceLabels = {
   host: 'Host', meeting_type: 'Meeting type', meeting_window: 'Meeting time', duration: 'Duration',
 };
@@ -26,6 +27,7 @@ const stages = new Set([
   'approval acknowledgement', 'approval reload recovery',
   'desktop decline login', 'desktop decline pending fields', 'desktop decline submit',
   'decline acknowledgement', 'foreign agent control login', 'foreign agent control refusal',
+  'demo foreign login', 'demo foreign review refusal',
   'owner agent control login', 'owner agent revoke', 'owner agent revoke uncertainty',
   'owner agent revoke retry', 'owner agent revoke acknowledgement',
   'foreign profile control login', 'foreign profile control refusal',
@@ -50,7 +52,7 @@ const loginPath = (reviewId) => `/login?${new URLSearchParams({ returnTo: review
 const ruleId = /^[a-z][a-z0-9-]{0,63}(?![\s\S])/;
 const diagnosticStage = /^(.+) \[axe:([a-z][a-z0-9-]{0,63}(?:,[a-z][a-z0-9-]{0,63}){0,19}); count:([1-9][0-9]{0,2})\](?![\s\S])/;
 
-export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } = {}) => {
+export const startStepUpBrowserProof = async ({ origin, owner, other, onStage, approvalDemo = false } = {}) => {
   let base;
   try {
     const url = new URL(origin);
@@ -59,7 +61,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
       check(typeof account?.email === 'string' && account.email.endsWith('@example.invalid') &&
         typeof account.password === 'string' && account.password.length > 0);
     }
-    check(onStage === undefined || typeof onStage === 'function');
+    check((onStage === undefined || typeof onStage === 'function') && typeof approvalDemo === 'boolean');
     base = url.origin;
   } catch { throw new Error(failure); }
   let currentStage = 'browser launch';
@@ -167,10 +169,11 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
     await expect(page.getByRole('heading', { name: 'Booking confirmed', exact: true })).toHaveCount(0);
     await expect(page.getByText('Booking confirmed', { exact: true })).toHaveCount(0);
   };
-  const capture = async (page, label) => {
+  const capture = async (page, label, demo = false) => {
     check(new URL(page.url()).pathname === '/authority/review');
     check(await page.locator('input[type="password"]').count() === 0);
-    await expect(page.getByRole('complementary', { name: 'Synthetic local browser proof', exact: true })).toBeVisible();
+    const fixtureLabel = demo ? demoLabel : 'Synthetic local browser proof';
+    await expect(page.getByRole('complementary', { name: fixtureLabel, exact: true })).toBeVisible();
     const directory = new URL('../../output/playwright/', import.meta.url);
     await mkdir(directory, { recursive: true });
     // Mask identity rows and any accidentally displayed account email. No
@@ -204,11 +207,18 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
     // Check immediately so a transient notification cannot pass by expiring.
     check(await page.getByText('Logged in successfully', { exact: true }).count() === 0);
   };
-  const signIn = async (page, reviewId, account, reviewUrl = `${base}${reviewPath(reviewId)}`,
-    signInHeading = 'Sign in to review this request') => {
+  const signIn = async (page, reviewId, account, {
+    reviewUrl = `${base}${reviewPath(reviewId)}`, signInHeading = 'Sign in to review this request', demo = false,
+  } = {}) => {
     await page.goto(reviewUrl);
     await expect(page.getByRole('heading', { name: signInHeading, exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    if (demo) {
+      await expect(page.getByRole('complementary', { name: demoLabel, exact: true })).toBeVisible();
+      await expect(page.getByText('Use the email and password for this local demo.', { exact: true })).toBeVisible();
+      await expect(page.getByRole('link', { name: 'Sign up', exact: true })).toHaveCount(0);
+      await expect(page.getByRole('link', { name: 'Project S home', exact: true })).toHaveCount(0);
+    }
     await submitCredentials(page, reviewId, account);
   };
   const pending = async (page, exact) => {
@@ -277,7 +287,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         report('foreign profile control login');
         const [targetResponse] = await Promise.all([
           page.waitForResponse(`${base}${ownerProfileTargetPath}`),
-          signIn(page, ownerProfileAccessReference, other, undefined, signInHeading),
+          signIn(page, ownerProfileAccessReference, other, { signInHeading }),
         ]);
         report('foreign profile control refusal');
         check(targetResponse.request().method() === 'GET' && targetResponse.status() === 403);
@@ -290,7 +300,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
       await inContext(phone, async (page) => {
         const verifyRequests = watchRemovals(page);
         report('owner profile control login');
-        await signIn(page, ownerProfileAccessReference, owner, undefined, signInHeading);
+        await signIn(page, ownerProfileAccessReference, owner, { signInHeading });
         await expect(page.getByRole('heading', { name: 'Manage booking details', exact: true })).toBeVisible();
         const remove = page.getByRole('button', { name: removeName, exact: true });
         await expect(remove).toBeEnabled();
@@ -352,7 +362,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         report('foreign agent control login');
         const [targetResponse] = await Promise.all([
           page.waitForResponse(`${base}${ownerAgentTargetPath}`),
-          signIn(page, ownerAgentAccessReference, other, undefined, signInHeading),
+          signIn(page, ownerAgentAccessReference, other, { signInHeading }),
         ]);
         report('foreign agent control refusal');
         check(targetResponse.status() === 403);
@@ -364,7 +374,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
       await inContext(phone, async (page) => {
         const verifyRequests = watchRevokes(page);
         report('owner agent control login');
-        await signIn(page, ownerAgentAccessReference, owner, undefined, signInHeading);
+        await signIn(page, ownerAgentAccessReference, owner, { signInHeading });
         await expect(page.getByRole('heading', { name: 'Manage agent access', exact: true })).toBeVisible();
         const revoke = page.getByRole('button', { name: revokeName, exact: true });
         await expect(revoke).toBeEnabled();
@@ -505,7 +515,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
       await inContext(desktop, async (page) => {
         const observed = observe(page, reviewId);
         report('desktop decline login');
-        await signIn(page, reviewId, owner);
+        await signIn(page, reviewId, owner, { demo: approvalDemo });
         report('desktop decline pending fields');
         await pending(page, exactReview);
         await accessible(page);
@@ -514,7 +524,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         await page.keyboard.press('Tab');
         const decline = page.getByRole('button', { name: 'Decline this request', exact: true });
         await expect(decline).toBeFocused();
-        await capture(page, 'desktop-pending');
+        await capture(page, 'desktop-pending', approvalDemo);
         report('desktop decline submit');
         await page.keyboard.press('Enter');
         report('decline acknowledgement');
@@ -523,13 +533,28 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         await noPrivateDetails(page, exactReview);
         await notBooked(page);
         await accessible(page);
-        await capture(page, 'declined-ack');
+        await capture(page, 'declined-ack', approvalDemo);
       });
     }),
     approveLost: (input) => safe(async () => {
       const { reviewId, exactReview } = validate(input);
       const { reviewUrl } = input;
       check(reviewUrl === `${base}${reviewPath(reviewId)}`);
+      if (approvalDemo) {
+        await inContext(phone, async (page) => {
+          const observed = observe(page, reviewId);
+          report('demo foreign login');
+          await signIn(page, reviewId, other, { reviewUrl, demo: true });
+          report('demo foreign review refusal');
+          await expect(page.getByRole('heading', { name: 'This request is no longer available', exact: true })).toBeVisible();
+          await noPrivateDetails(page, exactReview);
+          await expect(page.getByRole('button', { name: 'Decline this request', exact: true })).toHaveCount(0);
+          observed.assert([observed.read]);
+          await notBooked(page);
+          await accessible(page);
+          await capture(page, 'demo-foreign-unavailable', true);
+        });
+      }
       const { context, page } = await createPage(phone);
       const observed = observe(page, reviewId);
       let retried = false;
@@ -551,7 +576,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
       };
       await retained(async () => {
         report('lost approval login');
-        await signIn(page, reviewId, owner, reviewUrl);
+        await signIn(page, reviewId, owner, { reviewUrl, demo: approvalDemo });
         report('lost approval pending fields');
         await pending(page, exactReview);
         report('lost approval submit');
@@ -572,7 +597,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
         observed.assert([observed.read, observed.approve(exactReview)]);
         await notBooked(page);
         await accessible(page);
-        await capture(page, 'approval-uncertain');
+        await capture(page, 'approval-uncertain', approvalDemo);
       });
       return {
         retryApproval: () => safe(() => retained(async () => {
@@ -587,7 +612,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
           await notBooked(page);
           await expect(page.getByText(/permission to book, not a booking confirmation/i)).toBeVisible();
           await accessible(page);
-          await capture(page, 'approval-ack');
+          await capture(page, 'approval-ack', approvalDemo);
           retried = true;
         })),
         finish: () => safe(async () => {
@@ -600,7 +625,7 @@ export const startStepUpBrowserProof = async ({ origin, owner, other, onStage } 
             await notBooked(page);
             observed.assert([observed.read, observed.approve(exactReview), observed.approve(exactReview), observed.read]);
             await accessible(page);
-            await capture(page, 'approval-reload-unavailable');
+            await capture(page, 'approval-reload-unavailable', approvalDemo);
           });
           await abandon();
         }),

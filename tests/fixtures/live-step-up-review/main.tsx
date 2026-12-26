@@ -1,19 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { Toaster } from '@/components/ui/sonner';
 import { readBoundedText } from '@project-s/contracts';
 import { v2ActorRevokeInputSchema, v2BookerProfileDeleteInputSchema, v2UuidSchema } from '@project-s/contracts/v2';
 import { Button } from '@/components/ui/button';
 import ActorCredentialRevoke from '@/features/actor-credential-revoke/ActorCredentialRevoke';
 import BookerProfileRemoval from '@/features/booker-profile-removal/BookerProfileRemoval';
-import StepUpReview from '@/features/step-up-review/StepUpReview';
-import { useAuth } from '@/hooks/useAuth';
-import { authRoute } from '@/lib/auth';
 import Login from '@/pages/Login';
 import { createActorCredentialRevokeClient } from '@/services/actorCredentialRevokeClient';
 import { createReviewedBookerProfileDeleteClient } from '@/services/reviewedBookerProfileDeleteClient';
-import { createStepUpReviewClient } from '@/services/stepUpReviewClient';
+import { ApprovalReviewRoute } from '../approval-review-route';
 import '@/index.css';
 import { ownerAgentAccessReference, ownerAgentTargetPath } from './revoke-target.mjs';
 import { ownerProfileAccessReference, ownerProfileTargetPath } from './profile-target.mjs';
@@ -72,57 +69,24 @@ function OwnedControl({ token, principalId, kind }: { token: string; principalId
 // This entry is built and served only by the guarded disposable browser proof.
 // Ordinary App routes and the production build never import it.
 export function LiveReview() {
-  const location = useLocation();
-  const navigate = useNavigate();
-  const { session, user, loading, handleSignOut } = useAuth();
-  const [signingOut, setSigningOut] = useState(false);
-  const token = session?.access_token;
-  const principalId = user?.id;
-  const nonAnonymous = user?.is_anonymous === false && session?.user.id === principalId;
-  const client = useMemo(() => (
-    token && principalId && nonAnonymous
-      ? createStepUpReviewClient({ baseUrl: window.location.origin, accessToken: token })
-      : null
-  ), [token, principalId, nonAnonymous]);
-  const match = /^#review=([0-9a-f-]{36})$/.exec(location.hash);
-  const reference = v2UuidSchema.safeParse(match?.[1]);
-  const reviewId = !location.search && reference.success ? reference.data : '';
-  const destination = location.pathname + location.search + location.hash;
-  const controlKind = reviewId === ownerAgentAccessReference ? 'agent'
-    : reviewId === ownerProfileAccessReference ? 'profile' : null;
-  const signOut = async () => {
-    if (signingOut) return;
-    setSigningOut(true);
-    try { await handleSignOut(); } finally { setSigningOut(false); }
-  };
-
   return (
-    <>
-      {client && !loading && !signingOut && (
-        <div className="mx-auto flex max-w-2xl justify-end px-4 sm:px-6">
-          <Button type="button" variant="outline" className="min-h-11" onClick={() => void signOut()}>Sign out</Button>
-        </div>
-      )}
-      {loading ? <p role="status" className="mx-auto max-w-2xl p-6">Checking your sign-in…</p> : controlKind ? (
-        !signingOut && token && principalId && nonAnonymous ? (
-          <OwnedControl key={JSON.stringify([principalId, controlKind])} token={token} principalId={principalId} kind={controlKind} />
+    <ApprovalReviewRoute
+      renderControl={({ reviewId, account, signIn }) => {
+        const kind = reviewId === ownerAgentAccessReference ? 'agent'
+          : reviewId === ownerProfileAccessReference ? 'profile' : null;
+        if (!kind) return null;
+        return account ? (
+          <OwnedControl key={JSON.stringify([account.principalId, kind])} {...account} kind={kind} />
         ) : (
           <section className="mx-auto max-w-2xl space-y-4 p-6">
             <h1 className="text-xl font-semibold">
-              {controlKind === 'agent' ? 'Sign in to manage agent access' : 'Sign in to manage booking details'}
+              {kind === 'agent' ? 'Sign in to manage agent access' : 'Sign in to manage booking details'}
             </h1>
-            <Button type="button" className="min-h-11" onClick={() => navigate(authRoute('/login', destination))}>Sign in</Button>
+            <Button type="button" className="min-h-11" onClick={signIn}>Sign in</Button>
           </section>
-        )
-      ) : (
-        <StepUpReview
-          reviewId={reviewId}
-          sessionKey={!signingOut && client && principalId ? principalId : null}
-          client={signingOut ? null : client}
-          onSignIn={() => navigate(authRoute('/login', destination), { state: { requireFreshSignIn: true } })}
-        />
-      )}
-    </>
+        );
+      }}
+    />
   );
 }
 

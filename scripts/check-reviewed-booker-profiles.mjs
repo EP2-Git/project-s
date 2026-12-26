@@ -150,6 +150,7 @@ async function main() {
   let actorMcp;
   let httpProof;
   let browserAssets;
+  let approvalBrowserAssets;
   let browserProof;
   let browserPassed = 0;
   let browserSignedOut = false;
@@ -300,10 +301,12 @@ async function main() {
     console.log(`PostgREST statement timeout: fixed-delay SQL and RPC controls completed; configured RPC returned 57014; probe functions removed. Image ${image}; PostgreSQL ${databaseVersion}.`);
     if (browserRequested) {
       stage = 'guarded in-memory browser fixture build';
-      const { buildStepUpBrowserAssets } = await import('./lib/step-up-browser-assets.mjs');
-      browserAssets = await buildStepUpBrowserAssets({
+      const { buildStepUpBrowserAssets, buildLocalApprovalDemoBrowserAssets } = await import('./lib/step-up-browser-assets.mjs');
+      const browserOptions = {
         supabaseUrl: origin.origin, supabasePublishableKey: anonKey,
-      });
+      };
+      browserAssets = await buildStepUpBrowserAssets(browserOptions);
+      if (approvalStack) approvalBrowserAssets = await buildLocalApprovalDemoBrowserAssets(browserOptions);
     }
     const httpOptions = {
       binding,
@@ -327,7 +330,7 @@ async function main() {
     });
     const approvalHttpOptions = { ...httpOptions, rpc: approvalRpc };
     const approvalRoutes = createLocalApprovalDemoRoutes({
-      browserAssets,
+      browserAssets: approvalBrowserAssets,
       readReview: createStepUpReviewHandler(approvalHttpOptions),
       decideReview: createStepUpActionHandler(approvalHttpOptions),
       readStepUp: createDelegatedStepUpHandler(approvalHttpOptions),
@@ -846,6 +849,7 @@ async function main() {
       const { startStepUpBrowserProof } = await import('./lib/step-up-browser-proof.mjs');
       browserProof = await startStepUpBrowserProof({
         origin: httpProof.origin, owner: a.account, other: b.account,
+        approvalDemo: approvalStack,
         onStage: (label) => { stage = `real browser ${label}`; },
       });
       const beforeRecoveryAuth = httpAuthCalls;
@@ -1684,7 +1688,7 @@ async function main() {
       if (!httpQuiescent) stage = previousStage;
     } finally {
       for (const browser of clients) browser.auth.stopAutoRefresh();
-      await browserAssets?.close();
+      await Promise.all([browserAssets?.close(), approvalBrowserAssets?.close()]);
     }
   }
   check(!failed);

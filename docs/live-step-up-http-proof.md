@@ -47,10 +47,12 @@ same sign-in shell. The handlers verify the caller before the demo admits the
 selected review, pending decline, original actor booking or known receipt to
 Core. Foreign and unselected references get the same redacted refusal. Other
 app pages and proof-only routes have no fallback. The proof also exercises
-exact booking retry after a lost response. The broader automated proof tests
-the private control handlers separately. The browser bundle is still the
-test fixture. An approval-only browser entry and operator lifecycle are needed
-before a manual walkthrough can be enabled.
+exact booking retry after a lost response. Those isolated approval and decline
+journeys use a separate, in-memory browser entry with only sign-in and review.
+It reuses the existing screens, identifies the fictional data and keeps the
+person on the demo's approval path. A separate browser bundle still tests
+the private control handlers. The deliberate start, finish and verified
+cleanup are still required before enabling the manual walkthrough.
 
 The suite also checks statement-timeout behavior in the owned PostgREST
 runtime. Two short-lived read-only functions run the same fixed wait. The

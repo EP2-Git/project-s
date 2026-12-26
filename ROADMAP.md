@@ -123,7 +123,8 @@ empty authority state and the previously seeded records before scoped shutdown,
 plus preservation of the existing signup-to-deletion demo. The isolated proof
 uses strict loopback Host, Origin and forwarded-header admission and checks
 that denied transport requests cannot reach authority operations. The scoped
-approval, actor and receipt routes are exercised within the isolated proof.
+approval, actor and receipt routes are exercised within the isolated proof
+with an approval-only browser entry for phone approval and keyboard decline.
 The interactive launcher, confirmed booking within existing authority,
 deliberate start/finish and clean manual reruns remain required before
 enabling the full walkthrough.
