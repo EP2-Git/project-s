@@ -26,8 +26,7 @@ const mimeType = (name) => name.endsWith('.js') ? 'application/javascript; chars
   : name.endsWith('.woff2') ? 'font/woff2'
   : null;
 
-/** Builds actual UI modules in memory; neither serves nor enables an App route. */
-export const buildStepUpBrowserAssets = async ({ supabaseUrl, supabasePublishableKey } = {}) => {
+const buildBrowserAssets = async (entry, { supabaseUrl, supabasePublishableKey } = {}) => {
   if (supabaseUrl !== 'http://127.0.0.1:54321' || !anonKey(supabasePublishableKey)) {
     throw new TypeError('Invalid synthetic browser asset options.');
   }
@@ -56,7 +55,7 @@ export const buildStepUpBrowserAssets = async ({ supabaseUrl, supabasePublishabl
         sourcemap: false,
         assetsInlineLimit: 0,
         rolldownOptions: {
-          input: resolve(root, 'tests/fixtures/live-step-up-review/index.html'),
+          input: resolve(root, entry),
           output: {
             entryFileNames: 'assets/live-approval-[hash].js',
             chunkFileNames: 'assets/live-approval-chunk-[hash].js',
@@ -67,7 +66,7 @@ export const buildStepUpBrowserAssets = async ({ supabaseUrl, supabasePublishabl
     });
     if (Array.isArray(result) || !result || !Array.isArray(result.output)) throw new Error(failure);
     for (const item of result.output) {
-      if (item.type === 'asset' && item.fileName === 'tests/fixtures/live-step-up-review/index.html') {
+      if (item.type === 'asset' && item.fileName === entry) {
         if (html !== undefined) throw new Error(failure);
         html = typeof item.source === 'string' ? item.source : new TextDecoder().decode(item.source);
         continue;
@@ -103,3 +102,11 @@ export const buildStepUpBrowserAssets = async ({ supabaseUrl, supabasePublishabl
     async close() { closed = true; html = undefined; files.clear(); },
   };
 };
+
+/** Builds the broader regression fixture in memory. */
+export const buildStepUpBrowserAssets = (options) =>
+  buildBrowserAssets('tests/fixtures/live-step-up-review/index.html', options);
+
+/** Builds only the local demo's sign-in and approval screens in memory. */
+export const buildLocalApprovalDemoBrowserAssets = (options) =>
+  buildBrowserAssets('tests/fixtures/local-approval-demo/index.html', options);

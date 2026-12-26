@@ -10,13 +10,14 @@ import { toast } from 'sonner';
 import Logo from '@/components/common/Logo';
 import { authRoute, getAuthReturnTo, isApprovalReviewDestination } from '@/lib/auth';
 
-const Login = () => {
+const Login = ({ approvalDemo = false }: { approvalDemo?: boolean }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
-  const returnTo = getAuthReturnTo(location.search);
+  const destination = getAuthReturnTo(location.search);
+  const returnTo = approvalDemo && !isApprovalReviewDestination(destination) ? '/authority/review' : destination;
   const autoReturnGeneration = useRef(0);
   const navigationState: unknown = location.state;
   // This navigation hint requests a manual form; it never supplies authority.
@@ -61,7 +62,7 @@ const Login = () => {
 
       if (error) {
         // Check if it's an email verification error
-        if (error.message.includes('Email not confirmed')) {
+        if (!approvalDemo && error.message.includes('Email not confirmed')) {
           toast.error('Please verify your email address before logging in');
           navigate(authRoute('/email-verification', returnTo), { state: { email: email.trim().toLowerCase() } });
           return;
@@ -70,10 +71,12 @@ const Login = () => {
       }
 
       // Returning to the review confirms sign-in and keeps its controls clear.
-      if (!isApprovalReviewDestination(returnTo)) toast.success('Logged in successfully');
+      if (!approvalDemo && !isApprovalReviewDestination(returnTo)) toast.success('Logged in successfully');
       navigate(returnTo, { replace: true });
     } catch {
-      toast.error('Unable to sign in. Check your credentials and try again.');
+      toast.error(approvalDemo
+        ? 'Unable to sign in. Use the email and password for this demo and try again.'
+        : 'Unable to sign in. Check your credentials and try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -81,13 +84,15 @@ const Login = () => {
 
   return (
     <div className="min-h-screen bg-background flex flex-col items-center justify-center p-6">
-      <Logo className="mb-8" showBanner={false} />
+      {approvalDemo
+        ? <img className="mb-8 h-8 w-8" src="/favicon.svg" alt="Project S" />
+        : <Logo className="mb-8" showBanner={false} />}
 
       <Card className="w-full max-w-md animate-scale-in">
         <CardHeader>
           <CardTitle className="text-2xl">Welcome back</CardTitle>
           <CardDescription>
-            Sign in to your Project S account
+            {approvalDemo ? 'Use the email and password for this local demo.' : 'Sign in to your Project S account'}
           </CardDescription>
         </CardHeader>
         <form onSubmit={handleLogin}>
@@ -127,14 +132,16 @@ const Login = () => {
             >
               {isSubmitting ? 'Logging in...' : 'Log in'}
             </Button>
-            <div className="text-center">
-              <span className="text-foreground/70 text-sm">
-                Don't have an account?{' '}
-                <Link to={authRoute('/signup', returnTo)} className="text-indigo-300 hover:underline">
-                  Sign up
-                </Link>
-              </span>
-            </div>
+            {!approvalDemo && (
+              <div className="text-center">
+                <span className="text-foreground/70 text-sm">
+                  Don't have an account?{' '}
+                  <Link to={authRoute('/signup', returnTo)} className="text-indigo-300 hover:underline">
+                    Sign up
+                  </Link>
+                </span>
+              </div>
+            )}
           </CardFooter>
         </form>
       </Card>
